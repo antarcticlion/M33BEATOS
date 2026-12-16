@@ -68,6 +68,7 @@ struct mb_task {
     uint32_t        prof_count;         // タスクが自分で数える回数（ループの周回など。mb_prof_count、2026-10-23）
     uint8_t         qmi;                // QMI（フラッシュ・PSRAM）の印（2026-10-31）: bit0 = 触った（自分から待つと下ろす）、bit1 = いつも（スタックが PSRAM など）
     uint8_t         sig_active;         // シグナルのハンドラを呼んでいる（重ねて積まない）
+    uint8_t         sig_injected;       // 移植の層が枠を積んで mb_sig_deliver を走らせている（戻りの svc 1 で sig_active を下ろす。2026-12-04、監査 H2-7）
     uint32_t        sig_pend, sig_mask; // シグナル（2026-10-31）: 届いて未処理・止めている（bit n = 番号 n）
     uint32_t        sig_catch, sig_ign; // 関数で受ける・捨てる（どちらでもなければ既定の動き）
     void          (*sig_handler)(int sig);   // 受ける関数（タスクに 1 つ。番号で振り分ける）
@@ -172,12 +173,21 @@ int       mb_pause(void);                  // シグナルが来るまで眠る�
 int       mb_sleep_until(uint64_t at_us);
 uint64_t  mb_now_us(void);
 void      mb_set_slice_us(uint32_t us); // 既定のタイムスライス（0 = 回さない）
+// タスクごとのタイムスライス（0 = 既定）。同じ優先度に CPU を使い切るタスクが
+// いても、ほかのタスクが走れるように（2026-12-13）
+void      mb_task_set_slice_us(mb_task_t *t, uint32_t us);
 // ---- 短い排他（割り込みも止める。中で待たない）----
 uint32_t  mb_lock(void);
 void      mb_unlock(uint32_t saved);
 // ---- ミューテックス ----
 void      mb_mutex_init(mb_mutex_t *m, const char *name);
 int       mb_mutex_lock(mb_mutex_t *m, int64_t timeout_us);
+// 【2026-12-04、監査 H2-8】いつまでも待って必ず取る（シグナルの MB_ERR_INTR では取れていないので
+// やり直す）。戻り値を見ずに mb_mutex_lock(m, MB_FOREVER) を呼んでいた所はこれにする
+static inline void mb_mutex_lock_always(mb_mutex_t *m) {
+    while (mb_mutex_lock(m, MB_FOREVER) == MB_ERR_INTR) {
+    }
+}
 int       mb_mutex_unlock(mb_mutex_t *m);
 // ---- セマフォ ----
 void      mb_sem_init(mb_sem_t *s, uint32_t count, uint32_t max);

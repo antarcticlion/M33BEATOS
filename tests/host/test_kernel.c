@@ -120,6 +120,62 @@ static void test_slice(void) {
     expect_trace("A1 A2 A3 A4 B5 B6 B7 B8");
 }
 
+// ============ 3c. 上位のタスクが頻繁に割り込んでも、同じ優先度で回る（2026-12-13）============
+// 割り込まれて戻るたびにスライスの期限を付け直していたので、2 ms ごとに起きるシェルの
+// ようなタスクがいると期限が来ず、CPU を使い切るタスクの後ろの同じ優先度のタスクが
+// 一度も走れなかった。タスクごとのスライス（mb_task_set_slice_us）も確かめる
+static uint64_t t3c_a_end, t3c_b_first;
+static void t3c_busy(void *a) {
+    const int i = (int)(intptr_t)a;
+    for (int k = 0; k < 8; k++) {
+        sim_work(500);
+        if (i == 1 && !t3c_b_first) t3c_b_first = sim_now();
+    }
+    if (i == 0) t3c_a_end = sim_now();
+}
+static void t3c_high(void *a) {
+    (void)a;
+    for (int k = 0; k < 40; k++) { mb_sleep_us(300); sim_work(50); }
+}
+static void test_slice_preempted(void) {
+    begin("3c. slice survives frequent preemption by a higher task");
+    mb_set_slice_us(0);
+    mk(0, "A", t3c_busy, 22); mk(1, "B", t3c_busy, 22); mk(2, "H", t3c_high, 20);
+    mb_task_set_slice_us(&T[0], 1000); mb_task_set_slice_us(&T[1], 1000);
+    t3c_a_end = t3c_b_first = 0;
+    run();
+    CHECK(t3c_b_first && t3c_b_first < t3c_a_end, "B first ran at %u us, A ended at %u us (B must run before A ends)", (unsigned)t3c_b_first, (unsigned)t3c_a_end);
+    printf("  %s  B first at %u us, A ended at %u us\n", (t3c_b_first && t3c_b_first < t3c_a_end) ? "OK" : "NG", (unsigned)t3c_b_first, (unsigned)t3c_a_end);
+}
+
+// ============ 3d. 同じ優先度でミューテックスを取り合っても行列にならない（2026-12-13）============
+// 手渡しで持ち主になったタスクが、同じ優先度で CPU を使い切るタスクのスライスを
+// 待つ間、相手もまた待たされていた。持ち主を先に走らせ、残りのスライスを渡す
+static mb_mutex_t m3d;
+static uint64_t t3d_done[2], t3d_c_end;
+static void t3d_user(void *a) {
+    const int i = (int)(intptr_t)a;
+    for (int k = 0; k < 200; k++) {
+        mb_mutex_lock(&m3d, MB_FOREVER); sim_work(5); mb_mutex_unlock(&m3d);
+        sim_work(5);
+    }
+    t3d_done[i] = sim_now();
+}
+static void t3d_busy(void *a) { (void)a; for (int k = 0; k < 40; k++) sim_work(500); t3d_c_end = sim_now(); }
+static void t3d_high(void *a) { (void)a; for (int k = 0; k < 60; k++) { mb_sleep_us(300); sim_work(20); } }
+static void test_mutex_convoy(void) {
+    begin("3d. no lock convoy between equal priorities under time slicing");
+    mb_set_slice_us(0);
+    mb_mutex_init(&m3d, "m3d");
+    mk(0, "A", t3d_user, 22); mk(1, "B", t3d_user, 22); mk(2, "C", t3d_busy, 22); mk(3, "H", t3d_high, 20);
+    for (int i = 0; i < 3; i++) mb_task_set_slice_us(&T[i], 1000);
+    t3d_done[0] = t3d_done[1] = t3d_c_end = 0;
+    run();
+    const uint64_t ab = t3d_done[0] > t3d_done[1] ? t3d_done[0] : t3d_done[1];
+    CHECK(ab && ab < t3d_c_end, "A and B done at %u us, C at %u us (A and B need 4 ms of CPU, C 20 ms)", (unsigned)ab, (unsigned)t3d_c_end);
+    printf("  %s  A/B done at %u us, C at %u us\n", (ab && ab < t3d_c_end) ? "OK" : "NG", (unsigned)ab, (unsigned)t3d_c_end);
+}
+
 // ============ 4. ミューテックスの基本 ============
 static mb_mutex_t m4;
 static void t4_other(void *a) { (void)a; CHECK(mb_mutex_unlock(&m4) == MB_ERR_STATE, "unlock by a non-owner must fail"); CHECK(mb_mutex_lock(&m4, MB_NO_WAIT) == MB_TIMEOUT, "trylock while held"); tr("O"); }
@@ -689,7 +745,7 @@ static void test_prof(void) {
 }
 
 int main(void) {
-    test_preempt(); test_sleep(); test_slice(); test_mutex_basic(); test_lending(); test_chain(); test_mutex_timeout();
+    test_preempt(); test_sleep(); test_slice(); test_slice_preempted(); test_mutex_convoy(); test_mutex_basic(); test_lending(); test_chain(); test_mutex_timeout();
     test_handoff(); test_sem_isr(); test_flags(); test_queue(); test_suspend(); test_deadlock();
     test_limit(); test_limit_slice(); test_limit_yield(); test_limit_lend(); test_limit_nest(); test_prof(); test_gate(); test_touched(); test_signals(); test_random();
     printf("rtos kernel: %d checks, %s\n", checks, fails ? "NG" : "OK");

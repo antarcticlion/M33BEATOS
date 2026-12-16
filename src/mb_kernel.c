@@ -36,13 +36,17 @@ static mb_task_t *all_tasks;
 // コアごとの状態（SMP、2026-11-28）。名前は 1 コアのときの変数のまま、マクロで呼んだコアの分を指す
 typedef struct {
     uint64_t   c_slice_end;
+    mb_task_t *c_slice_task;               // スライスを使っているタスク（2026-12-13）
+    uint64_t   c_slice_until;              // その期限（実時間。割り込まれて戻ったら残りを使う）
     uint64_t   c_last_switch_us;
     mb_task_t *c_pre_top;
     bool       c_yielding;
 } mb_core_t;
-static mb_core_t core_st[MB_NCORES] = { [0 ... MB_NCORES - 1] = { .c_slice_end = MB_NEVER } };
+static mb_core_t core_st[MB_NCORES] = { [0 ... MB_NCORES - 1] = { .c_slice_end = MB_NEVER, .c_slice_until = MB_NEVER } };
 #define CORE_ST        (core_st[mb_core_id()])
 #define slice_end      (CORE_ST.c_slice_end)
+#define slice_task     (CORE_ST.c_slice_task)
+#define slice_until    (CORE_ST.c_slice_until)
 #define last_switch_us (CORE_ST.c_last_switch_us)
 #define pre_top        (CORE_ST.c_pre_top)
 #define yielding       (CORE_ST.c_yielding)
@@ -313,10 +317,24 @@ static mb_task_t *kernel_pick_locked(void) {
     }
     if (next != prev) { next->switches++; mb_kernel_switches++; }
     CUR_SET(next);
+    // スライスの持ち主が自分から止まった（待ち・眠り・終わり）:
+    // 次は新しいスライス
+    if (prev && slice_task == prev && prev != next &&
+        (prev->state != MB_T_READY || prev->suspended))
+        slice_task = NULL;
     // タイムスライス: 同じ優先度にほかのタスクがいるときだけ（プリエンプションを許可する優先度上限を置いている間は回さない）
     const uint32_t sl = (next->slice_us ? next->slice_us : slice_default) * !limited(next);
     const bool others = others_for(next, c);
-    const uint64_t want = (sl && others) ? now + sl : MB_NEVER;
+    uint64_t want = (sl && others) ? now + sl : MB_NEVER;
+    // 割り込まれて戻った: 残りのスライスを使う（期限が過ぎていればすぐ回る）
+    if (want != MB_NEVER && next == slice_task && slice_until != MB_NEVER)
+        want = slice_until;
+    if (want != MB_NEVER) {
+        slice_task = next;
+        slice_until = want;
+    } else if (slice_task == next) {
+        slice_task = NULL;
+    }
     if (next != prev || want == MB_NEVER || slice_end == MB_NEVER) { slice_end = want; rearm(); }
     after_pick(prev, next, c);
     sig_check(next);
@@ -346,6 +364,8 @@ void mb_kernel_alarm(void) {
             link_insert_before(&ready[c->prio], &c->link);
             need_switch();
         }
+        if (slice_task == c)
+            slice_task = NULL;                          // 使い切った: 次に選ばれたら新しいスライス
     }
     rearm();
     mb_port_irq_restore(s);
@@ -407,7 +427,7 @@ void mb_init(void) {
     all_tasks = NULL; started = false; started_mask = 0; slice_default = 0;
     for (unsigned k = 0; k < MB_NCORES; k++) {
         mb_cur_core[k] = NULL;
-        core_st[k] = (mb_core_t){ .c_slice_end = MB_NEVER };
+        core_st[k] = (mb_core_t){ .c_slice_end = MB_NEVER, .c_slice_until = MB_NEVER };
     }
     for (unsigned k = 0; k < MB_NCORES; k++) {          // アイドルのタスクはコアごと、そのコアに固定
         mb_task_create(&idle_tasks[k], "idle", idle_entry, NULL, idle_stack[k], sizeof idle_stack[k], MB_PRIO_IDLE);
@@ -469,6 +489,9 @@ static void detach(mb_task_t *t) {                      // どの列からも外
     if (m && m->owner) recompute(m->owner, 0);
     for (mb_task_t **pp = &all_tasks; *pp; pp = &(*pp)->all_next) if (*pp == t) { *pp = t->all_next; break; }
     t->state = MB_T_DEAD;
+    for (unsigned k = 0; k < MB_NCORES; k++)
+        if (core_st[k].c_slice_task == t)
+            core_st[k].c_slice_task = NULL;             // TCB が使い回されても古いスライスを引き継がない
 }
 
 void mb_task_exit(void) {
@@ -593,6 +616,16 @@ uint32_t mb_task_set_stack_limit(uint32_t limit) {
 mb_task_t *mb_task_first(void) { return all_tasks; }
 uint64_t  mb_now_us(void) { return mb_port_now_us(); }
 void      mb_set_slice_us(uint32_t us) { slice_default = us; }
+void      mb_task_set_slice_us(mb_task_t *t, uint32_t us) {
+    const uint32_t s = mb_port_irq_save();
+    t->slice_us = us;
+    // いま同じ優先度に並んでいて、スライスが回っていなければ始める
+    if (started_mask && (t == mb_cur || t->state == MB_T_READY)) {
+        if (t->on_core >= 0) kick((unsigned)t->on_core);
+        else need_switch();
+    }
+    mb_port_irq_restore(s);
+}
 uint32_t  mb_lock(void) { return mb_port_irq_save(); }
 void      mb_unlock(uint32_t s) { mb_port_irq_restore(s); }
 
@@ -602,6 +635,8 @@ void mb_yield(void) {
     if (others_for(t, mb_core_id())) {                  // 同じ優先度に（このコアで走れる）ほかがいれば、末尾へ回る
         link_remove(&t->link);
         link_insert_before(&ready[t->prio], &t->link);
+        if (slice_task == t)
+            slice_task = NULL;                          // 譲った: 次に選ばれたら新しいスライス
         yielding = true;
         need_switch();
     } else if (limited(t) && top_for(mb_core_id()) < t->prio) {   // プリエンプションを許可する優先度上限で待たせていた、より高いタスクへ譲る
@@ -650,6 +685,20 @@ static void own_del(mb_task_t *t, mb_mutex_t *m) {
     m->next_owned = NULL;
 }
 
+// 待つ相手（ミューテックスの持ち主）が同じ優先度で実行待ちなら、列の先頭へ出し、
+// 待つタスクの残りのスライスを渡す（2026-12-13）。手渡しで持ち主になったタスクが
+// 同じ優先度のほかのタスクのスライスを一回り待つ間、相手もまた待たされ、
+// メモリを取るたびに数十 ms かかった（Ruby のヒープのロックの行列）
+static void owner_run_next(mb_task_t *o, const mb_task_t *t) {
+    if (!o || o->state != MB_T_READY || o->suspended || o->prio != t->prio ||
+        !link_linked(&o->link) || !eligible(o, mb_core_id()))
+        return;
+    link_remove(&o->link);
+    link_insert_before(ready[o->prio].next, &o->link);
+    if (slice_task == t)
+        slice_task = o;
+}
+
 int mb_mutex_lock(mb_mutex_t *m, int64_t timeout_us) {
     if (cant_block()) return MB_ERR_ISR;
     const uint32_t s = mb_port_irq_save();
@@ -660,6 +709,7 @@ int mb_mutex_lock(mb_mutex_t *m, int64_t timeout_us) {
     t->want = m;
     block_cur(&m->q, timeout_us, MB_T_BLOCKED);
     recompute(m->owner, 0);                             // 持ち主へ貸す（その先へも）
+    owner_run_next(m->owner, t);
     mb_port_irq_restore(s);                             // ここで切り替わり、手渡されるか時間切れで戻る
     return t->wait_rc;                                  // MB_OK なら持ち主はもう自分（mb_mutex_unlock が手渡した）
 }
@@ -928,13 +978,18 @@ int mb_sigwait(uint32_t set, int64_t timeout_us, int *sig) {
     return rc;
 }
 // 届いているシグナルを処理する（タスクの中で。移植の層が積んだ枠から、または自分に送ったとき・止めていたものを外したとき）。
-// 入る前に sig_active を 1 にしてある（重ねて積まない）。抜ける前に下ろす
+// 入る前に sig_active を 1 にしてある（重ねて積まない）。抜ける前に下ろす。
+// 【2026-12-04、監査 H2-7】移植の層が積んだ枠から走っているときは、戻りの svc 1
+// （mb_port_sig_return_c）が下ろす（ここで下ろすと svc 1 までの間に枠が重なった）
+static inline void sig_deliver_done(mb_task_t *t) {
+    if (!t->sig_injected) t->sig_active = 0u;
+}
 void mb_sig_deliver(void) {
     mb_task_t *t = mb_cur;
     for (;;) {
         const uint32_t s = mb_port_irq_save();
         const uint32_t d = sig_ready(t);
-        if (!d) { t->sig_active = 0u; mb_port_irq_restore(s); return; }
+        if (!d) { sig_deliver_done(t); mb_port_irq_restore(s); return; }
         const int sig = __builtin_ctz(d);
         const uint32_t bit = MB_SIGBIT(sig);
         if (!(bit & SIG_UNSTOPPABLE) && (t->sig_catch & bit) && t->sig_handler) {   // 関数で受ける: その間はこの番号を止める
@@ -951,18 +1006,21 @@ void mb_sig_deliver(void) {
         }
         if (sig == MB_SIGSTOP) {                        // 止まる（CONT・mb_task_resume で戻る）
             if (t->owned) {                             // ミューテックスを持っている間は手放すまで待つ（2026-11-23、mb_mutex_unlock が手放したら呼び直す）
-                t->sig_active = 0u;
+                sig_deliver_done(t);
                 mb_port_irq_restore(s);
                 return;
             }
             t->sig_pend &= ~bit;
-            mb_port_irq_restore(s);
+            // 【2026-12-04、監査 H2-9】割り込みを戻してから止めると、その間に来た CONT が
+            // 「止まっていない」と捨てられ、そのあと自分で止まって戻らなかった。止めてから戻す
+            // （mb_task_suspend の中の irq_save は入れ子でよい。切り替えは戻したあと）
             (void)mb_task_suspend(t);
+            mb_port_irq_restore(s);
             continue;
         }
         if ((t->sig_ign & bit) || (bit & SIG_DFL_IGNORE)) { t->sig_pend &= ~bit; mb_port_irq_restore(s); continue; }
         if (t->owned) {                                 // 終わる。ただしミューテックスを持っている間は待つ（mb_mutex_unlock が手放したら呼び直す）
-            t->sig_active = 0u;
+            sig_deliver_done(t);
             mb_port_irq_restore(s);
             return;
         }

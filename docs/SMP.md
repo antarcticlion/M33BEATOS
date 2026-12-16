@@ -32,7 +32,7 @@
 
 ## 4. コアごとの状態
 今のグローバル変数のうち次をコアごとにする (`mb_core[2]`):
-`cur` (今の `mb_cur`)、`slice_end`、`last_switch_us`、`yielding`、`pre_top`、アイドルのタスク (コアに固定)。
+`cur` (今の `mb_cur`)、`slice_end`、`slice_task` / `slice_until`（2026-12-13 のバックポートで追加）、`last_switch_us`、`yielding`、`pre_top`、アイドルのタスク (コアに固定)。
 全体で共有のまま: 実行可能キュー、時間切れの列、全タスクの鎖、`started`、切り替え回数の合計。
 `mb_cur` はアセンブリ (PendSV) から読むので、`SIO CPUID` (0xD0000000) でコア番号を取って `mb_core[c].cur` を引く。
 

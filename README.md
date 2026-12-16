@@ -12,6 +12,10 @@ RP2350 (Cortex-M33) 専用のリアルタイム OS。
 ## 出どころと状態
 - 2026-11-28: sgnano の `src/rtos/` (コミット 2daee1a、sgnano の core1 で実働しているもの) から再整備した。
 
+- 2026-12-16: sgnano の現在の `src/rtos/` からバックポート出来る修正を反映した:
+  2026-12-04 の監査修正（H2-7 シグナル復帰の `sig_injected`、H2-8 `mb_mutex_lock_always`、H2-9 STOP の順序）と、
+  2026-12-13 のタイムスライス修正（割り込まれて戻ったら残りのスライスを使う、`mb_task_set_slice_us`、同じ優先度のミューテックス持ち主を先に走らせる）。
+  SMP 版では `slice_task` / `slice_until` をコアごとに持つ。ホスト・QEMU の試しと単独ビルドで確認（実機は未確認）。
 - 次の目標は **SMP (両コアで 1 つのカーネル)** 対応。設計は [docs/SMP.md](docs/SMP.md)。
   AMP/SMP 対応版は、後で sgnano へバックポートする。
 - 使っているプロジェクト: sgnano (core1、バックポート前の版)。
@@ -56,6 +60,13 @@ m33beatos_use_pico_locks(app)   # 任意
 - ホストの模擬器 (2 コア、SMP): 1,513,782 checks OK (ASan / UBSan つき)
 - QEMU mps2-an505: `m33 port: OK`
 - 単独ビルド (pico2): `libm33beatos.a`・`rtos_test.uf2` (core1 だけ、sgnano の形)・`rtos_smp_test.uf2` (両コア)、警告 0
+- 実機: 未確認
+
+## 2026-12-16 の確認結果 (sgnano の監査修正・スライス修正のバックポート後)
+- ホストの模擬器 (1 コア): 7,131,403 checks OK (ASan / UBSan つき)、タスクの取り合いの試し 213 checks OK
+- ホストの模擬器 (2 コア、SMP): 1,525,376 checks OK (ASan / UBSan つき)
+- QEMU mps2-an505: `m33 port: OK`
+- 単独ビルド (pico2): `rtos_test.elf`・`rtos_smp_test.elf`、警告 0 (`cmake --build build`)
 - 実機: 未確認
 
 ## SMP の使い方 (両コア)

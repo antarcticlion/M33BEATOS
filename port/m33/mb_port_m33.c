@@ -68,6 +68,7 @@ void mb_port_sig_inject(mb_task_t *t) {
     for (int i = 0; i < 8; i++) s[i] = 0;
     s[8] = EXC_RETURN_THREAD_PSP;
     t->sig_ret = (uintptr_t)keep;
+    t->sig_injected = 1u;
     t->sp = s;
 }
 // svc 1（mb_sig_trampoline から、SVC の中で）: 控えから元の続きへ。ハンドラの浮動小数点の遅延の積み（LSPACT）は捨てる
@@ -77,6 +78,11 @@ mb_task_t *mb_port_sig_return_c(void) {
     t->cop = keep[0];
     for (int i = 0; i < 6; i++) t->dcp[i] = keep[1 + i];
     t->sp = (uint32_t *)(uintptr_t)keep[7];
+    // 【2026-12-04、監査 H2-7】sig_active はここで下ろす。mb_sig_deliver が戻る前に下ろすと、
+    // svc 1 までの数命令の間に切り替わったとき sig_check がもう 1 つ枠を積み、sig_ret（元の続き）を
+    // 上書きして戻れなくなっていた（ミューテックスを持っている間の STOP で起きやすい）
+    t->sig_injected = 0u;
+    t->sig_active = 0u;
     FPU_FPCCR &= ~1u;
     __asm volatile ("dsb\n isb" ::: "memory");
     return t;
