@@ -1,8 +1,9 @@
 // M33BEATOS の RP2350 の移植の層（2026-10-17）。時計とアラームは TIMER1（1MHz）。
 // SMP（2026-11-28、docs/SMP.md の 9 節・10.5 節）: 参加するコアごとに mb_port_rp2350_init() を呼ぶ（例外の表の写し・アラーム・IPI）。
 //   アラームの番号はコアごと（既定 core0 = 0、core1 = 1。sgnano のように core1 だけで動かすなら 1 番だけを使い、0 番は Ruby の tick に残る）。
-//   IPI は SIO の doorbell（pico-sdk で取る）。SIO_IRQ_BELL は共有のハンドラで受ける。アプリが SIO_IRQ_BELL を専有するときは
-//   MB_IPI_EXTERNAL=1 にして、アプリのハンドラから mb_port_ipi_isr() を呼ぶ
+//   IPI は SIO の doorbell（pico-sdk で取る）。SIO_IRQ_BELL は専用のハンドラで受ける
+//   （pico-sdk の共有ハンドラはスロット列が全コア共通なので、2 コア目で登録すると 1 コア目の入口スロットを
+//   書き換えてしまう）。アプリが SIO_IRQ_BELL を使うときは MB_IPI_EXTERNAL=1 にして、アプリのハンドラから呼ぶ
 // - 時刻: TIMER1 の 64 ビットの数（µs）。core0 の time_us_64（TIMER0）とは別の数なので、core0 と時刻を比べるときは TIMER0 を使う
 // - アラーム: alarm[1] は下位 32 ビットとの比較。遠い期限は 2^30 µs で頭打ちにし、早く起きたらカーネルが張り直す
 // - 例外の表: 両コアは既定で同じ表を使う。core1 には表の写しを持たせ（VTOR）、PendSV・SVC・UsageFault をそこにだけ入れる
@@ -186,7 +187,9 @@ void mb_port_rp2350_init(void) {
         restore_interrupts(s);
     }
 #if !MB_IPI_EXTERNAL
-    irq_add_shared_handler(SIO_IRQ_BELL, mb_port_ipi_isr, PICO_SHARED_IRQ_HANDLER_DEFAULT_ORDER_PRIORITY);
+    // 共有ハンドラ（irq_add_shared_handler）は使わない: スロット列が全コア共通で、2 コア目が登録すると
+    // 1 コア目のベクタが指す先頭スロットを「2 番目以降のスロット」の形に書き換えてしまう（2026-12-17、実機）
+    irq_set_exclusive_handler(SIO_IRQ_BELL, mb_port_ipi_isr);
     irq_set_priority(SIO_IRQ_BELL, MB_IPI_IRQ_PRIO);
     irq_set_enabled(SIO_IRQ_BELL, true);
 #endif

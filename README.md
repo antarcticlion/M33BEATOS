@@ -69,6 +69,13 @@ m33beatos_use_pico_locks(app)   # 任意
 - 単独ビルド (pico2): `rtos_test.elf`・`rtos_smp_test.elf`、警告 0 (`cmake --build build`)
 - 実機: 未確認
 
+## 2026-12-17 実機確認結果 (RP2350B2、`weact_studio_rp2350b_core`、UART0 GP44/45 921600)
+- ビルド: `-DPICO_BOARD=weact_studio_rp2350b_core -DMB_TEST_UART=0 -DMB_TEST_UART_TX=44 -DMB_TEST_UART_RX=45 -DMB_TEST_BAUD=921600`
+- `tests/rp2350/rtos_test`: `m33 port: OK`、`[rtos] test end, code 0`（整数・FP 遅延保存・優先度貸し出し・スライス 200us/20us・DCP・シグナル・PSPLIM すべて実機で OK）
+- `tests/rp2350_smp/rtos_smp_test`: 初回は SIO_IRQ_BELL の割り込みで UsageFault INVSTATE（PC=0, task=pin0）。共有ハンドラ `irq_add_shared_handler` のスロットを両コアが共有していたのが原因（2 コア目の登録で 1 コア目の入口スロットが非先頭形に書き換わる）。`mb_port_rp2350_init` を各コアの表への `irq_set_exclusive_handler` に変更して PASS。
+  - 10 秒: pin0 = core0 のみ 36,300 回、pin1 = core1 のみ 36,317 回、mig moves 1,721・bad 0、pingpong 72,564 回（avg 24us、max 1422us）、`smp test: PASS`
+- SMP のテストファームは 10 秒後に `smp test: PASS` を出して停止（`wfi`）する
+
 ## SMP の使い方 (両コア)
 ```c
 mb_init();

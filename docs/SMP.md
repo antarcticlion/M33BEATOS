@@ -133,7 +133,7 @@ M33BEATOS の特徴として SMP でも残し、正式な機能にする (2026-1
 | S1 | コアごとの状態とカーネルロックを入れる (まだ 1 コアで動かす) | ホスト模擬器の既存テストが通る → **2026-11-28 済** |
 | S2 | affinity・on_core・選び方・make_ready の配り先・IPI の抽象 | 2 コアのホスト模擬器 → **2026-11-28 済** |
 | S3 | RP2350 の移植の層 (コアごとの VTOR・アラーム・doorbell・起動・スピンロック) と PendSV の CPUID 対応 | ビルド → **2026-11-28 済 (ビルドのみ)** |
-| S4 | 実機の試しのファーム (`tests/rp2350_smp/`) | 実機 → **ファームはできた。実機は未確認** |
+| S4 | 実機の試しのファーム (`tests/rp2350_smp/`) | 実機 → **2026-12-17 済**（RP2350B2、`weact_studio_rp2350b_core`、SIO_IRQ_BELL を専用ハンドラにして PASS） |
 | S5 | アプリへの組み込み (ATA エンジンのタスク、USB・BOT/SCSI のタスク、ドライブ管理のタスク) | 実機 |
 | S6 | sgnano へのバックポート (AMP/SMP 対応版) | sgnano の試し一式 |
 
@@ -172,8 +172,11 @@ M33BEATOS の特徴として SMP でも残し、正式な機能にする (2026-1
 移植の層 (RP2350):
 - 例外の表の写しはコアごと (`core_vectors[2][128]`、512 バイト境界)。`mb_port_rp2350_init()` を参加するコアごとに呼ぶ
 - アラームはコアごと (`MB_ALARM_NUM_CORE0` = 0、`MB_ALARM_NUM_CORE1` = 1。変えられる)
-- IPI: doorbell を `multicore_doorbell_claim_unused(0x3, true)` で取り、SIO_IRQ_BELL の共有ハンドラ (優先度 0x40) で受ける。
-  アプリが SIO_IRQ_BELL を専有する (sgnano の c0task・描画) ときは `MB_IPI_EXTERNAL=1` にし、アプリのハンドラから `mb_port_ipi_isr()` を呼ぶ
+- IPI: doorbell を `multicore_doorbell_claim_unused(0x3, true)` で取り、SIO_IRQ_BELL の専用ハンドラ (優先度 0x40) で受ける。
+  アプリが SIO_IRQ_BELL を専有する (sgnano の c0task・描画) ときは `MB_IPI_EXTERNAL=1` にし、アプリのハンドラから `mb_port_ipi_isr()` を呼ぶ。
+  **【2026-12-17 実機】** `irq_add_shared_handler` は使わない: 共有ハンドラのスロット列は全コア共通なので、2 コア目が SIO_IRQ_BELL を登録すると
+  1 コア目のベクタが指す先頭スロットを「2 番目以降のスロット」の形に書き換えてしまう（1 コア目で割り込みに入ると EXC_RETURN を積まずに
+  `pop {r0, pc}` へ進み PC=0・UsageFault INVSTATE になっていた）。各コアの写しの表へ `irq_set_exclusive_handler` で直接入れる
 - pico-sdk のロック: 持ち主 = タスクならタスクの番地、割り込み・参加していないコアならコアの番号。待ちはタスクなら眠り
 - ライブラリは `pico_multicore` をリンクする
 
