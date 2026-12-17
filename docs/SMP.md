@@ -1,194 +1,155 @@
-# M33BEATOS SMP 化 設計 (案)
+# M33BEATOS SMP 仕様
 
-最終更新: 2026-11-28 / 対象: M33BEATOS (sgnano コミット 2daee1a の src/rtos から再整備)
+最終更新: 2026-12-17
 
-## 1. 目的
-- RP2350 の 2 コア (Cortex-M33 ×2) で 1 つのカーネルを共有し、タスクをどちらのコアでも走らせる (SMP)。
-- RP2350 専用 RTOS として強化する。ほかのプロジェクトからも使える形にする。
-- 既存の性質は保つ: 32 段の優先度、tickless、優先度の貸し出し (鎖)、プリエンプションを許可する優先度上限、
-  3 段のコンテキスト保存 (整数 / 単精度 FP / DCP)、PSPLIM、シグナル、プロファイル。
+## 1. 概要
 
-非目標: 3 コア以上 (RP2350 専用のため 2 固定)、コア間のロードバランスの最適化 (優先度の規則だけで決める)。
+M33BEATOS は RP2350 の 2 コア (Cortex-M33 ×2) で 1 つのカーネルを共有する SMP 構成に対応しています。同じソースで 1 コア構成も動きます。
 
-## 2. スケジューリングの規則
-- **全体で 1 つの実行可能キュー** (優先度ごとの輪 + ビットの表) を両コアが共有する。走っているタスクも今までどおりキューに残す。
-- タスクに **affinity** (走ってよいコアのビット: bit0 = core0, bit1 = core1。既定は両方) と **on_core** (いま走っている / 切り替え中のコア、無ければ -1) を持たせる。
-- コア c が次に走らせるタスク = 優先度の高い順に、`affinity` に c を含み、`on_core` が -1 か c のタスクの先頭。
-- **不変条件 (SMP の公平性)**: 落ち着いた状態では、走っていない実行可能なタスク T と、T が走れるコア k について、
-  `T.prio >= run_limit(cur[k])` (どのコアでも、走っているタスクより高いタスクが待たされていない)。
-- タスクが実行可能になったとき (make_ready):
-  1. 走れるコアのうち、いま走っているタスクの `run_limit` を超えて高いコアを探す
-  2. 該当が複数なら、走っているタスクの優先度がいちばん低いコア (同じならアイドル中・自分のコアを優先)
-  3. 自分のコアなら PendSV、もう一方のコアなら **IPI** (SIO の doorbell) を送る
-- タイムスライスはコアごと (同じ優先度に、そのコアで走れるタスクがほかにいるときだけ回す)。
-- プリエンプションを許可する優先度上限: タスクごとの値は今までどおり。「上限を置いたままプリエンプションされたタスクの鎖」はコアごとに持つ。
+- SMP 構成: 2 コアともカーネルに参加し、1 つの実行可能キューを共有する。タスクはどちらのコアでも走り、affinity で走るコアを制限できる。
+- 1 コア構成: 参加するコアは 1 つだけ。もう一方のコアはカーネルを初期化・起動しない。1 コアのホスト模擬器（`MB_NCORES=1`）と、両コアのうち片方だけが参加する RP2350 構成の両方がある。
+- RP2350 は 2 コア固定で、3 コア以上は扱わない。
+
+`MB_NCORES` はカーネルが状態を持つコアの数です。ヘッダの既定は 1、CMake の `m33beatos` ライブラリは `MB_NCORES=2` を PUBLIC で定義します。2 コアのホスト試験も `MB_NCORES=2` でビルドします。
+
+実際にカーネルに参加するコアは、そのコアで `mb_port_rp2350_init()` を呼んでから `mb_start()` または `mb_start_secondary()` を呼んだコアです。参加するコアの集合は `started_mask` で持っています。片方のコアだけが `mb_start()` を呼べば、そのコアだけでカーネルが動きます。
+
+## 2. スケジューリング
+
+- 実行可能なタスクは 1 つの共通キュー（優先度ごとの輪とビットの表）にあり、両コアが共有する。走っているタスクもキューに残っている。
+- タスクは `affinity`（走ってよいコアのビット: bit0 = core0、bit1 = core1。既定は `MB_CORE_ANY`）と `on_core`（いま走っている・切り替え中のコア。無ければ -1）を持つ。
+- コア c が選べるタスクは、`affinity` に c を含み、`on_core` が -1 か c のタスク。コア c はその中から優先度がいちばん高いタスクを選ぶ。同じ優先度の中は到着順で、タイムスライスで順に回す。
+- タスクが実行できるようになったとき（`make_ready()` → `place()`）は、参加しているコアのうち次の条件で置き場所を決める。
+  1. タスクの affinity にコアが含まれ、関所が閉じていれば QMI の印の無いタスクであること
+  2. そのコアのいまのタスクの「プリエンプションを許可する優先度上限」より、タスクの優先度が高いこと
+  3. 複数のコアが当てはまるときは、いま走っているタスクの優先度がいちばん低いコア（同じなら自分のコア）を選ぶ
+- 選んだコアが自分のコアなら PendSV、ほかのコアなら IPI で選び直しを頼む。どのコアも条件に当てはまらないとき、同じ優先度のタスクが走っているコアがあれば、そのコアのスライスを始める。
+- 公平性の不変条件: 落ち着いた状態では、走っていない実行可能なタスク T と T が走れる参加コア k について、T の優先度はコア k の走っているタスクの優先度上限より高いか、同じ優先度の並びにいる。
+- タスクが切り替わったあと（`after_pick()`）、ほかのコアに選び直しが必要なタスクが残っていれば、そのコアへ IPI を送る。
+- タイムスライスはコアごとに持つ（`slice_task` / `slice_until`）。同じ優先度のタスクがそのコアで走れるときだけ回す。上位のタスクに割り込まれて同じタスクへ戻ったときは、残りのスライスを使う。
+- プリエンプションを許可する優先度上限で待たされているタスクの鎖（`pre_top`）もコアごとに持つ。
 
 ## 3. カーネルの排他
-- 今の `mb_port_irq_save()` (BASEPRI を上げる、入れ子可) に、**コア間のスピンロック**を足した「カーネルロック」にする (大きな 1 つのロック)。
-  - スピンロックは pico-sdk の `spin_lock_*` を使う (RP2350 ではソフトウェアスピンロックが既定。RP2350-E2 を避ける)
-  - 同じコアでの入れ子は数で持つ (スピンロックは最初の 1 回だけ取る)
-- 割り込みから使う `*_isr` も同じロックを取る (短い区間だけ。中で待たない)。
-- カーネルの中の区間は短いままにする (重い仕事はロックの外)。
 
-## 4. コアごとの状態
-今のグローバル変数のうち次をコアごとにする (`mb_core[2]`):
-`cur` (今の `mb_cur`)、`slice_end`、`slice_task` / `slice_until`（2026-12-13 のバックポートで追加）、`last_switch_us`、`yielding`、`pre_top`、アイドルのタスク (コアに固定)。
-全体で共有のまま: 実行可能キュー、時間切れの列、全タスクの鎖、`started`、切り替え回数の合計。
-`mb_cur` はアセンブリ (PendSV) から読むので、`SIO CPUID` (0xD0000000) でコア番号を取って `mb_core[c].cur` を引く。
+- カーネルの排他は `mb_port_irq_save()` / `mb_port_irq_restore()` で行う。これは BASEPRI を `MB_BASEPRI`（既定 `0x20`）まで上げ、同じコアでの入れ子を数え、`MB_NCORES > 1` では最初の 1 回だけコア間のスピンロックを取る。
+- RP2350 のスピンロックは pico-sdk の `PICO_SPINLOCK_ID_OS1` を使う（`spin_lock_unsafe_blocking` / `spin_unlock_unsafe`）。BASEPRI により、カーネルの排他中は同じコアの割り込みが入れ替わらない。
+- 割り込みから呼ぶ `*_isr` 系（`mb_sem_give_isr`、`mb_flags_set_isr`、`mb_queue_send_isr`、`mb_gate_close_isr`、`mb_gate_open_isr`、`mb_kill` など）も同じカーネルロックを取る。ロックの中では待たない。
+- 割り込みの中や PRIMASK で割り込みを止めている間は眠れない。待つ関数は待たずに `MB_ERR_ISR` を返す（`cant_block()`）。
+- カーネルのロックを持つ区間は短く保つ。重い処理はロックの外で行う。
 
-## 5. 切り替え (PendSV、コア c)
-1. 前のタスクのレジスタを積む (r4-r11、FP を使っていれば s16-s31、DCP を使っていれば X/Y/EF)。
-   **FP の遅延保存**: s16-s31 を積む命令 (vstmdb) が、遅延していた s0-s15 の保存をその場で起こすので、この時点で前のタスクの枠は完成している。
-2. カーネルロックを取り、`mb_kernel_pick(c)`:
-   前のタスクの `on_core = -1` (ここから他のコアが選べる) → 次を選ぶ → `next.on_core = c` → 前のタスクがもう一方のコアで走るべきなら IPI。
-3. ロックを返し、次のタスクの CPACR (CP4 = DCP)、PSPLIM を設定してレジスタを戻す。
+## 4. コアごとの状態と共有する状態
+
+コアごとに持つ状態（`mb_core_t core_st[MB_NCORES]`）:
+
+- いまのタスク: `mb_cur_core[k]`（`mb_cur` マクロは呼んだコアの分を引く）
+- タイムスライス: `slice_end`、`slice_task`、`slice_until`
+- 最後の切り替え時刻: `last_switch_us`
+- プリエンプションを許可する優先度上限で待たされている鎖: `pre_top`
+- `yielding`
+
+全体で共有する状態:
+
+- 優先度ごとの実行可能キュー `ready[]` とビットの表 `ready_map`
+- 時間切れの列 `timeouts`
+- すべてのタスクの鎖 `all_tasks`
+- 参加しているコアの集合 `started_mask`
+- 関所の状態と、関所が開くのを待つ列
+
+`mb_cur_core` はアセンブリ（PendSV）からも読む。PendSV / SVC / UsageFault は RP2350 の SIO CPUID（`0xD0000000`）でコア番号を読み、`mb_cur_core[コア]` を引く。C 側で `mb_cur` を読むとき、`MB_NCORES > 1` では `mb_current()` が PRIMASK を一瞬止めて読む（コア番号を読んでからタスクを読む間に別のコアへ移されると、別のタスクを読むため）。カーネルの中で `mb_cur_core` に書くときはロックを持っている。
+
+アイドルタスクはコアごとに 1 つあり、そのコアの affinity に固定されている。
+
+## 5. 切り替え (PendSV)
+
+1. PendSV は前のタスクのレジスタを積む。
+   - 整数: r4〜r11 と EXC_RETURN
+   - 単精度 FP: EXC_RETURN の bit4 が 0（そのタスクが FP を使った）なら s16〜s31。s0〜s15・FPSCR はハードの遅延保存（`vstmdb` を実行するとハードが先に保存する）
+   - DCP: タスクの印（`cop` の bit0）があれば X・Y・EF の 6 語を保存する（`MB_HAS_DCP=1`）
+2. BASEPRI を上げて `mb_kernel_pick()` を呼ぶ。ここで前のタスクの `on_core` を -1 にし、次のタスクを選ぶ。前のタスクが実行可能なままなら、ほかのコアが選べるようになる。選んだら次のタスクの `on_core = c` を立てる。ほかのコアに選び直しが必要なら IPI を送る。
+3. 次のタスクの印に合わせて CPACR の CP4（DCP）を許可・禁止し、`dcp[6]` に保存してあれば DCP の状態を戻す。PSPLIM に次のタスクの `splim` を入れ、r4〜r11・EXC_RETURN、必要なら s16〜s31 を戻して復帰する。
 
 前のタスクの保存が終わってから `on_core` を外すので、保存中のタスクをもう一方のコアが拾うことはない。
 
-## 6. 時間
-- 時計は TIMER1 の 64 ビットの数 (今と同じ)。
-- アラームはコアごと。**使うタイマーとアラームの番号はコアごとに設定できるようにする** (既定: core0 = TIMER1 alarm0、core1 = TIMER1 alarm1。
-  sgnano は TIMER1 alarm0 を core0 の Ruby の tick に使っているので、参加するのが core1 だけなら alarm1 だけを使う)。
-- 各コアは「自分のスライスの終わり」と「全体の時間切れの列のいちばん近い期限」の早い方に張る。
-  時間切れは両コアが拾いうるが、ロックの中で列から外すので 1 回しか処理されない (遅いコア (UDMA のバーストで割り込み禁止など) があっても、もう一方が処理する)。
+## 6. 時間とアラーム
+
+- 時計は TIMER1 の 64 ビット値（µs）。`mb_port_now_us()` は上位・下位を整合して読む。
+- アラームはコアごとに 1 本。既定は core0 = TIMER1 アラーム 0、core1 = TIMER1 アラーム 1（`MB_ALARM_NUM_CORE0` / `MB_ALARM_NUM_CORE1` で変更できる）。TIMER1 の比較レジスタは下位 32 ビットなので、遠い期限は 2^30 µs で頭打ちにし、早く起きたらカーネルが張り直す。
+- 各コアは「自分のスライスの終わり」と「全体の時間切れの列のいちばん近い期限」の早い方にアラームを張る。
+- 時間切れの列は全体で共有し、アラームの処理はカーネルロックの中で列から外すので、両コアのアラームから同じ期限が 2 回処理されることはない。
+- 割り込みの優先度は `MB_ALARM_IRQ_PRIO`（既定 `0x40`）。カーネルの排他（`MB_BASEPRI = 0x20`）で止まる優先度にする。
 
 ## 7. コア間の割り込み (IPI)
-- SIO の doorbell を使う。割り込みはカーネルロックで止まる優先度 (0x40、アラームと同じ)。
-- 受けたコアは PendSV を立てるだけ (選び直しは PendSV の中)。
-- 使う場面: 他のコアでより高いタスクが走れるようになった、他のコアで走っているタスクへのシグナル・一時停止・削除・優先度の変更・affinity の変更。
 
-## 8. API の追加・変更
-| API | 内容 |
+- SIO の doorbell を `multicore_doorbell_claim_unused(0x3, true)` で取る。`mb_port_ipi(core)` は相手コアの doorbell を鳴らす。
+- 既定（`MB_IPI_EXTERNAL=0`）では、`mb_port_rp2350_init()` が各コアの例外の表の写しへ `mb_port_ipi_isr` を専用ハンドラとして入れる（`irq_set_exclusive_handler(SIO_IRQ_BELL, ...)`）。優先度は `MB_IPI_IRQ_PRIO`（既定 `0x40`）。
+  - 共有ハンドラ（`irq_add_shared_handler`）は使わない。共有ハンドラのスロット列は全コア共通で、2 コア目が登録すると 1 コア目の入口スロットを書き換えてしまうため。
+- `MB_IPI_EXTERNAL=1` では SIO_IRQ_BELL のハンドラをアプリが持ち、そのハンドラから `mb_port_ipi_isr()` を呼ぶ。
+- 受け取ったコアの `mb_port_ipi_isr()` は自分の doorbell を下ろし、PendSV を立てる。次のタスクの選択は PendSV の中の `mb_kernel_pick()` で行う。
+- IPI を送る場面:
+  - ほかのコアで、より高い優先度のタスクが走れるようになった
+  - 走っているタスクの優先度・affinity が変わった、シグナルが届いた
+  - タスクの削除・一時停止、関所の開閉で既存のタスクを降ろす・選び直す
+
+## 8. SMP 向け API
+
+| API / マクロ | 内容 |
 |---|---|
-| `int mb_task_set_affinity(mb_task_t *t, uint32_t mask)` | 走ってよいコア。走っているコアが外れたら IPI で追い出す |
-| `uint32_t mb_task_get_affinity(const mb_task_t *t)` | |
-| `unsigned mb_core_id(void)` | 今のコア |
-| `MB_CORE0` / `MB_CORE1` / `MB_CORE_ANY` | affinity の値 |
-| `void mb_start(void)` | 呼んだコアで始める。もう一方のコアは `mb_start_secondary()` (core1 のエントリから呼ぶ) |
-| `mb_task_delete` / `mb_task_suspend` | 他のコアで走っているタスクには印を付けて IPI。そのコアの切り替えで処理する (呼び手には MB_OK、完了は切り替え後) |
+| `int mb_task_set_affinity(mb_task_t *t, uint32_t mask)` | 走ってよいコアのビットを設定する。走っているコアが外れたら IPI で追い出す |
+| `uint32_t mb_task_get_affinity(const mb_task_t *t)` | affinity を返す（NULL ならいまのタスク） |
+| `MB_CORE0` / `MB_CORE1` / `MB_CORE_ANY` | affinity の値（`MB_CORE_ANY = (1u << MB_NCORES) - 1u`） |
+| `unsigned mb_core_id(void)` | 呼んだコアの番号 |
+| `mb_task_t *mb_current(void)` | `MB_NCORES > 1` のとき、割り込みを一瞬止めて読んだいまのタスク |
+| `void mb_start_secondary(void)` | もう一方のコアでカーネルを参加させて始める（そのコアで `mb_port_rp2350_init()` のあとで呼ぶ。戻らない） |
+| `void mb_port_rp2350_init(void)` | 参加するコアごとに、`mb_start` / `mb_start_secondary` の前に呼ぶ |
 
-`mb_task_create` は今のまま (affinity = 両方)。固定したいタスクは作ったあと (始まる前) に `mb_task_set_affinity`。
+- `mb_task_create()` が作るタスクの affinity の既定は `MB_CORE_ANY`。固定したいタスクは `mb_task_set_affinity()` で設定する。
+- `mb_task_delete()` / `mb_task_suspend()` は、対象がほかのコアで走っているとき、IPI で降ろしてから戻る（待つ間は `mb_port_relax()`）。
+- ミューテックスの優先度貸し出し・タイムスライス・シグナル・関所は SMP でも動く。ロック・アラーム・タスクの状態は上記のとおりコアごと・全体で共有する。
 
-## 9. 移植の層 (RP2350)
-- 例外の表は **コアごとに写し** (VTOR)。PendSV / SVC / UsageFault / doorbell / アラーム を入れる。
-- 起動: core0 が `mb_init` → タスクを作る → `multicore_launch_core1(core1_entry)` → `mb_start()`。core1 は `mb_port_rp2350_init_core()` → `mb_start_secondary()`。
-- pico-sdk のロックの差し替え: 持ち主 = どちらのコアでもタスクならタスクの番地、割り込み・RTOS 前はコア番号 (0 / 1)。待ちは、タスクなら短い眠り。
-- TinyUSB など「割り込みを登録したコアで受ける」ドライバのタスクは、そのコアに固定する。
+## 9. QMI の印と関所 (SMP)
 
-## 10. QMI の印 (PSRAM フラグ) と関所
-M33BEATOS の特徴として SMP でも残し、正式な機能にする (2026-11-28 方針)。
-- 印 (`qmi`): タスクが QMI (フラッシュ・PSRAM) に触る印。bit0 = 触った (自分から待つ・眠ると下ろす、MPU の MemManage で自動で付く)、
-  bit1 = いつも (スタックが PSRAM など)。
-- 関所: 閉じている間、カーネルは印の無いタスクだけを選ぶ。**QMI は両コアで共有なので、閉じたら両コアに効かせる**。
-  - `mb_gate_close_isr()`: 両コアのいまのタスクに印が無ければ true。印のあるコアには PendSV / IPI で切り替えを頼んで false
-  - 切り替えで両コアが印の無いタスクになったとき、最後に安全になったコアで `hook` を 1 回呼ぶ (安全になった知らせ)
-  - `mb_gate_wait()` / MemManage による自動の印付けは今までどおり
-- 使い道: sgnano の core0 の FB 取得 (PSRAM の帯域を独占する区間)、フラッシュへの書き込み (XIP を止める区間。`flash_safe_execute` の代わりに、
-  止めるのは QMI に触るタスクだけで済む)、PSRAM を DMA で大きく読み書きする区間。
-- 未決: 閉じる側が割り込みではなくタスクのとき (自分自身は通す) の API、閉じている時間の上限の監視。
+QMI は両コアで共有するフラグ（フラッシュ・PSRAM）なので、関所を閉じると参加している両コアに効く。
 
-## 10.5 構成: 参加するコアを選ぶ (sgnano との互換)
-カーネルに参加するコアの集合 `MB_CORES` (ビルド時の設定、既定 = 両コア) を持たせ、同じソースで次の構成を作れるようにする。
+- 関所が閉じている間、各コアは QMI の印の無いタスク（とアイドル）だけを選ぶ。スライスは回さない。
+- `mb_gate_close_isr()` は関所を閉じ、参加している各コアのいまのタスクを調べる。印のあるタスクが走っているコアがあれば選び直しを頼み、false を返す。すべてのコアで印の無いタスクなら true を返す。
+- `mb_gate_open_isr()` は関所を開き、関所の待ち列のタスクを起こして、参加している各コアに選び直しを頼む。
+- 両コアとも印の無いタスクになったとき、`mb_gate_set_hook()` のフックを 1 回呼ぶ。
+- 印の無いタスクが閉じている間に QMI に触ると MemManage になる。`mb_gate_touched()` が印を付けて関所の待ち列で眠らせる（上限 5ms）。開いたあと、触った命令からやり直す。
+- `mb_task_set_qmi(t, true)` はいつもの印（bit1）を付ける。スタックが QMI の先（RP2350 では `0x1xxxxxxx`）なら、作成時に自動で付く。
 
-| 構成 | 例 | 内容 |
-|---|---|---|
-| SMP (両コア) | RP2350 の 2 コア | 両コアが 1 つのカーネルを共有。affinity で固定もできる |
-| 片方のコアだけ | sgnano (core1 = RTOS、core0 = ベアメタル) | 今の sgnano と同じ動き。参加しないコアからは `*_isr` と `mb_now_us` だけを使う |
+## 10. RP2350 の初期化と起動
 
-片方のコアだけの構成で守ること (sgnano で実働している性質):
-- 例外の表の写し (VTOR) は参加するコアにだけ入れる (core0 の Ruby も PSP で走るため、共有の表だと core0 の誤りまで受けてしまう)
-- アラームは参加するコアの分だけ張る (TIMER1 alarm0 は sgnano の Ruby の tick)
-- 参加しないコアの割り込みからの `*_isr` (セマフォ・フラグ・列・関所の close/open) は、カーネルロック (スピンロック) を取って使える。
-  起こしたタスクの切り替えは、参加するコアへ IPI で頼む (今は同じコアの PendSV を立てる前提)
-- 関所 (QMI) は、参加しないコア (sgnano の core0) が閉じる使い方をそのまま支える。効くのは参加するコアのタスクだけ
-- pico-sdk のロックの差し替え: 参加しないコアは今までどおり「持ち主 = コア番号、待ち = `__wfe`」
-- 参加するコアが 1 つなら、SMP の追加分 (コア間の選び直し・IPI) は動かない。カーネルロックのスピンロックは、参加しないコアの `*_isr` のために残す
+### 2 コア (SMP)
 
-**sgnano の Core 0 サブタスク (`src/core0/c0task.c`、2026-11-24、SGX ABI 5.19) を残す**:
-- c0task は sgnano 側の独立したスケジューラ (core0 の描画ループの空きで最大 4 本、描画要求で PendSV 退避、core0 専用の VTOR・doorbell・UsageFault)。
-  PSRAM から起動した SGX のアプリが `task_create_core0` で core0 のサブタスクを起こす。
-- 片方のコアだけの構成では M33BEATOS は core0 の VTOR・PendSV・SVC・UsageFault・アラームに触らないので、c0task はそのまま動く。
-- doorbell は pico-sdk の `multicore_doorbell_claim_unused` で取る (sgnano は c0task 2 本・描画 2 本を取っている。RP2350 は 8 本)。
-  SDK 2.2.0 の取り方の不具合 (sgnano の render.c のコメント) に合わせ、両コアの分として取る。
-- c0task から core1 のタスクを起こす今の道 (doorbell → core1 の割り込み → `mb_sem_give_isr`) はそのまま使える。
-  SMP 版では、参加しないコアの割り込みから直接 `*_isr` を呼ぶ道も増える。
-- 将来の選択肢 (バックポート時に判断、必須ではない): core0 もカーネルに参加させ、描画ループを core0 固定の最上位タスク、
-  c0task を core0 固定の普通のタスクに置き換える (`task_create_core0` = affinity 付きの `mb_task_create`)。
+```c
+/* core0 */
+mb_init();
+mb_task_create(&t, "usb", usb_task, NULL, stk, sizeof stk, 10);
+mb_task_set_affinity(&t, MB_CORE1);
+mb_port_rp2350_init();
+multicore_launch_core1(core1_entry);   /* core1_entry で mb_port_rp2350_init() のあと mb_start_secondary() */
+mb_start();
 
-バックポートの確認: sgnano の試し一式 (`scripts/test_rtos.py`、実機の `scripts/rp2350_rtos/`) を、片方のコアだけの構成で通す。
+/* core1 */
+void core1_entry(void) {
+    mb_port_rp2350_init();
+    mb_start_secondary();
+}
+```
 
-真の AMP (両コアに独立したカーネルを 1 つずつ) は今回の対象外。必要になったら、コアごとの状態をインスタンスとして分ける形で後から足せる。
+### 1 コア
 
-## 11. 試し
-0. 片方のコアだけの構成 (`MB_CORES` = 1 コア) で、今の試し (ホスト 7,098,873 checks・QEMU・実機) がそのまま通ること (sgnano 互換)
-1. **ホストの模擬器を 2 コアに**: 仮想の 2 コアを 1 本のスレッドで交互に進める (どちらのコアを進めるかは乱数。カーネルの出入りで入れ替える)。
-   今の場面と乱数の混ぜに加え、SMP の不変条件 (同じタスクが 2 つのコアで走らない、第 2 節の公平性、affinity を守る、
-   切り替え中のタスクを選ばない) を毎回確かめる。1 コアの設定で今の 7,098,873 checks がそのまま通ることを回帰とする。
-2. **実機 (RP2350 の任意のボード)**: コア間の受け渡し (セマフォ・列)、移動の多いタスクでの整数 / FP / DCP の中身の保存、IPI の遅れ、
-   片方のコアが割り込みを長く止めたときに時間切れがもう一方で処理されること。
+参加するコアだけで `mb_port_rp2350_init()` を呼び、`mb_start()` を呼ぶ。もう一方のコアを参加させない構成では、そのコアの例外の表・アラーム・割り込みにカーネルは触れない。例えば core1 だけを参加させる場合は、core1 で `mb_port_rp2350_init()` を呼んでから `mb_start()` を呼び、core0 ではカーネルを初期化・起動しない。
 
-## 12. 進め方
-| 段 | 内容 | 確認 |
-|---|---|---|
-| S1 | コアごとの状態とカーネルロックを入れる (まだ 1 コアで動かす) | ホスト模擬器の既存テストが通る → **2026-11-28 済** |
-| S2 | affinity・on_core・選び方・make_ready の配り先・IPI の抽象 | 2 コアのホスト模擬器 → **2026-11-28 済** |
-| S3 | RP2350 の移植の層 (コアごとの VTOR・アラーム・doorbell・起動・スピンロック) と PendSV の CPUID 対応 | ビルド → **2026-11-28 済 (ビルドのみ)** |
-| S4 | 実機の試しのファーム (`tests/rp2350_smp/`) | 実機 → **2026-12-17 済**（RP2350B2、`weact_studio_rp2350b_core`、SIO_IRQ_BELL を専用ハンドラにして PASS） |
-| S5 | アプリへの組み込み (ATA エンジンのタスク、USB・BOT/SCSI のタスク、ドライブ管理のタスク) | 実機 |
-| S6 | sgnano へのバックポート (AMP/SMP 対応版) | sgnano の試し一式 |
+`mb_port_rp2350_init()` は次の処理をそのコアに対して行う。
 
-## 13. 未決
-- 関所: タスクから閉じる API、閉じている時間の監視 (第 10 節)
-- アイドルのタスクのスタックの大きさ (コアごとに 1 つ)
-- sgnano へのバックポートの時期 (方針: AMP/SMP 対応版を後でバックポートする)
+- 現在の例外の表を写し（`core_vectors[2][128]`、512 バイト境界）、PendSV・SVC・UsageFault の入口を差し替えて VTOR を写しへ向ける
+- そのコアの TIMER1 アラームを止め、割り込みを有効にして `alarm_irq` を専用ハンドラとして登録する
+- doorbell をまだ取っていなければ取る
+- `MB_IPI_EXTERNAL=0` なら SIO_IRQ_BELL に `mb_port_ipi_isr` を専用ハンドラとして登録する
 
-## 14. 進捗
-### S1 (2026-11-28 済)
-- `MB_NCORES` (コンパイル時。RP2350 = 2、ホスト模擬器・QEMU = 1)。`m33beatos` ライブラリが PUBLIC で渡す
-- `mb_cur` → `mb_cur_core[MB_NCORES]` とマクロ `mb_cur` (呼んだコアの分)。`mb_core_id()` を公開
-- コアごとの状態 `core_st[]`: slice_end・last_switch_us・pre_top・yielding (名前は元の変数のままマクロで引く)。
-  共有のまま: 実行可能キュー・時間切れの列・全タスクの鎖・アイドルのタスク (S2 でコアごとに)
-- カーネルロック: `mb_port_irq_save/restore` に、コアごとの入れ子の数とスピンロック (`PICO_SPINLOCK_ID_OS1`) を足した (MB_NCORES > 1 のとき)
-- `mb_kernel_pick` はカーネルロックを取って選ぶ (PendSV から)
-- PendSV / SVC / UsageFault のアセンブリは SIO CPUID でコアの `mb_cur_core` を引く (`cur_slot` マクロ、ip を使う)
-- 移植の層に `mb_port_core()` を追加 (RP2350 = get_core_num、模擬器・QEMU = 0)
-- 確認: ホスト模擬器 7,098,873 checks OK・core1 tasks 213 checks OK・QEMU `m33 port: OK`・RP2350 ビルド警告 0 (PendSV に CPUID の読み出しが入ったことを逆アセンブルで確認)。実機は未確認
+## 11. 確認状況
 
-### S2・S3 (2026-11-28 済、実機は未確認)
-カーネル:
-- タスクに `affinity` (既定 MB_CORE_ANY) と `on_core` (-1 / 走っているコア)。アイドルのタスクはコアごと (そのコアに固定)
-- 選び方: コア c は `first_eligible(c)` (affinity に c があり、ほかのコアで走っていないタスクの最上位)
-- `place(t)`: 走れるようになったタスクを、走っているタスクがいちばん低いコアへ (同じなら自分のコア)。どこにも入れなければ同じ優先度のスライスを始める
-- **取りこぼしの見直し**: pick のあと、ほかのコアにいまのタスクより高い走れるタスクが残っていれば、そのコアに選び直しを頼む
-  (place で起こしたコアが別のタスクを選んだとき、置き場所を失ったタスクが低いタスクの後ろで待つのを、2 コアの模擬器が見つけた)
-- 切り替え: pick の初めに前のタスクの `on_core = -1` (PendSV は積んでから pick を呼ぶので、ここから先はほかのコアが拾ってよい)。選んだら `on_core = c`
-- ほかのコアで走っているタスクの削除・一時停止は、IPI で降ろしてから戻る (`wait_off_other_core`、待つ間は `mb_port_relax`)
-- 優先度の変更・affinity の変更・シグナル・関所の開け閉めは、関係するコアに選び直しを頼む
-- 関所: 閉じたら両コアに効く。hook は両コアとも印の無いタスクになったときに呼ぶ
-- **`mb_cur` を読む間に別のコアへ移されると別のタスクを読む** → MB_NCORES > 1 では `mb_current()` (PRIMASK を一瞬止めて読む)。
-  カーネルの中の書き込みは `CUR_SET` (ロックを持って)
-- 新しい API: `mb_task_set_affinity` / `mb_task_get_affinity` / `mb_start_secondary` / `mb_core_id` / `MB_CORE0` `MB_CORE1` `MB_CORE_ANY`
-
-移植の層 (RP2350):
-- 例外の表の写しはコアごと (`core_vectors[2][128]`、512 バイト境界)。`mb_port_rp2350_init()` を参加するコアごとに呼ぶ
-- アラームはコアごと (`MB_ALARM_NUM_CORE0` = 0、`MB_ALARM_NUM_CORE1` = 1。変えられる)
-- IPI: doorbell を `multicore_doorbell_claim_unused(0x3, true)` で取り、SIO_IRQ_BELL の専用ハンドラ (優先度 0x40) で受ける。
-  アプリが SIO_IRQ_BELL を専有する (sgnano の c0task・描画) ときは `MB_IPI_EXTERNAL=1` にし、アプリのハンドラから `mb_port_ipi_isr()` を呼ぶ。
-  **【2026-12-17 実機】** `irq_add_shared_handler` は使わない: 共有ハンドラのスロット列は全コア共通なので、2 コア目が SIO_IRQ_BELL を登録すると
-  1 コア目のベクタが指す先頭スロットを「2 番目以降のスロット」の形に書き換えてしまう（1 コア目で割り込みに入ると EXC_RETURN を積まずに
-  `pop {r0, pc}` へ進み PC=0・UsageFault INVSTATE になっていた）。各コアの写しの表へ `irq_set_exclusive_handler` で直接入れる
-- pico-sdk のロック: 持ち主 = タスクならタスクの番地、割り込み・参加していないコアならコアの番号。待ちはタスクなら眠り
-- ライブラリは `pico_multicore` をリンクする
-
-試し:
-- `tests/host/port_host_smp.c` + `test_smp.c`: 仮想の 2 コア (コアごとの時計、遅れているコアを先に、同じなら乱数)。
-  場面 7 つ (両コアへの広がり・固定・置き場所・コアをまたいだ起床・コアをまたいだ優先度の貸し出し・関所・ほかのコアで走るタスクの削除) と
-  乱数の混ぜ 30 通り。不変の条件 (同じタスクが 2 コアで走らない・on_core と mb_cur の一致・affinity・全コアが落ち着いたときの公平さ・列の形)。
-  **1,513,782 checks OK** (ASan / UBSan つき、`scripts/test_rtos.py` に入れた)
-- 1 コアの回帰: ホスト 7,099,540 checks OK (S1 前の 7,098,873 から増えたのは、resume・優先度変更でも同じ優先度のスライスを始めるようになったため)、
-  core1 tasks 213 OK、QEMU OK
-- 実機の試しのファーム `tests/rp2350_smp/` (`rtos_smp_test.uf2`): 固定・ピンポン・移動しながらの単精度 / 倍精度 (DCP) の答え・移動の回数。10 秒で PASS / FAIL
-
-### 実機で確かめること (S4)
-- `rtos_smp_test` の PASS、ピンポンの往復時間、移動の回数
-- 既存の `rtos_test` (core1 だけ、sgnano の形) がそのまま通ること
+- ホストの模擬器（`MB_NCORES=1` と `MB_NCORES=2`、ASan / UBSan つき）と QEMU mps2-an505 の試験が通る（`python3 scripts/test_rtos.py`）。
+- 実機 RP2350B2 (`weact_studio_rp2350b_core`) で、1 コア構成の `rtos_test` と SMP 構成の `rtos_smp_test` を確認済み（2026-12-17）。`rtos_smp_test` は 10 秒後に `smp test: PASS` を出して停止する。
+- 1 コア構成の試験（`rtos_test`）は core1 だけを参加させ、core0 は UART の準備だけでカーネルを起動しない。

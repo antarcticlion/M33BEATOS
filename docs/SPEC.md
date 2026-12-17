@@ -1,283 +1,264 @@
-# M33BEATOS 仕様（2026-10-17、2026-10-18・2026-10-23 に追記）
+# M33BEATOS 仕様
 
-sgnano の core1 で動かす自作の RTOS。core0 はベアメタルのまま（ライン割り込み・描画・音）。core1 はこの RTOS の上で、
-描画の手伝い（いちばん高い優先度のタスク）と、USB・アプリ・ファイル・Ruby・LAN などを動かす（2026-10-17 に統合した。下の節）。
+最終更新: 2026-12-17
 
-**いまのタスク**（2026-10-23）:
+## 1. 概要
 
-【訂正 2026-11-20】優先度を付け直した（ユーザー指示: 段の間を 1 つずつ空け、あとから「この 2 つの間」に入れられるように）。
-**10 までを 2 倍、19 を 24、SGX のタスクは 18 + 2 x prio（上限 30）**。下の 2 つの表の数は付け直す前のもの。いまの数:
+M33BEATOS は RP2350 (Cortex-M33 ×2) 向けの小さなリアルタイム OS です。C11 の静的ライブラリとして提供し、単独のファームでも、pico-sdk を使うアプリケーションに組み込んでも使えます。1 コア構成と 2 コア SMP 構成に対応します（SMP の詳細は [SMP.md](SMP.md)）。
 
-【訂正 2026-11-27】11/24 の音楽優先の調整（コミット 2406699）で、音楽を 17・先読みを 18 に上げ、Ruby・Python・SGX を 20 に下げた。
-**SGX のタスクは 20 + 2 x prio（上限 30）**。下の表がいまの数（コードの `mb_task_create` の引数と `SGX_PRIO`・`RB_TASK_PRIO` などで確かめた）。
-11/20 に付け直したときの表は、その下に残す。
+- 動的メモリ確保を使わない。タスク制御ブロック・ミューテックス・待ちのバッファは呼び出し側が用意する
+- 32 段の優先度、tickless の 64 ビット µs 時計、タイムスライス
+- ミューテックスの優先度貸し出し（鎖）と、プリエンプションを許可する優先度上限
+- セマフォ・フラグ・固定長列、POSIX 風シグナル
+- QMI（フラッシュ・PSRAM）の印と関所
+- コンテキスト保存 3 段（整数・単精度 FP の遅延保存・DCP）と PSPLIM
+- タスクのプロファイル
 
-| 優先度 | タスク |
-|---|---|
-| 0 | `render`（描画の手伝い） |
-| 2 | `prof`（数える役） |
-| 6 | `cdviz`（CD のスペクトログラム） |
-| 8 | `sndseq`（シーケンサー） |
-| 10 | `filer`・`lan` |
-| 12 | `uart`・`compact` |
-| 14 | `usb` |
-| 16 | `app`（アプリ／監督） |
-| 17 | `music`（音楽の合成。音楽を優先するため奇数の段に入れた） |
-| 18 | `music read`（音楽の先読み） |
-| 20 | `ruby`・`python`・SGX の prio 0（シェル・SG BASIC を含む）・`wavout`・`archive`（ファイラーの書庫）・`vgmload` / `vgmstop` |
-| 22 | Ruby / Python のサブタスク（シェルの `start` / 背景の仕事など）・SGX の prio 1 |
-| 24 | SGX の prio 2（cpubench の計算） |
-| 26 | SGX の prio 3（`sh pipe`: シェルのパイプの段） |
-| 30 | SGX の prio 5 以上（いちばん下の段） |
-| 31 | アイドル |
+## 2. ビルド設定と定数
 
-11/20 に付け直したときの表（【訂正 2026-11-27】古い。上の表がいまの数）:
-
-| 優先度 | タスク |
-|---|---|
-| 0 | `render`（描画の手伝い） |
-| 2 | `prof`（数える役） |
-| 6 | `cdviz`（CD のスペクトログラム） |
-| 8 | `sndseq`（シーケンサー） |
-| 10 | `filer`・`lan` |
-| 12 | `uart`・`compact` |
-| 14 | `usb` |
-| 16 | `app`（アプリ／監督） |
-| 18 | `music`・`ruby`・`python`・SGX の入口（prio 0） |
-| 20 | `music read`（先読み）・`archive`（ファイラーの書庫）・`wavout`・`vgmload` / `vgmstop`・SGX の prio 1 |
-| 22 | SGX の prio 2（cpubench の計算: 先読みより下） |
-| 24 | `sh pipe` / `sh bg`（SGX の prio 3） |
-| 30 | SGX の prio 6 以上（いちばん下の段） |
-| 31 | アイドル |
-
-【訂正 2026-11-27】11/24 から音楽（17）だけは奇数の段にある。奇数の段（1・3・5・…・29）は空けてある。書庫の作業（`arcfw`）は呼び手と同じ段。
-
-【訂正 2026-11-27】この表の優先度の数は 2026-11-20 より前のもの（タスクの役目の説明として残す）。いまの数は頭の表。
-
-| タスク | 優先度 | 中身 |
+| マクロ | 既定 | 内容 |
 |---|---|---|
-| `render` | 0 | 描画の手伝い（`render.c`）。表示の余裕が 12 ラインを切ったら core0 のライン割り込みが doorbell で起こす。1 ペアを描く間は BASEPRI 0xE0 |
-| `prof` | 1 | 数える役（`src/rtos/mb_prof.c`、下の「プロファイル」の節）。1 秒ごとに各タスクの数を環へ |
-| `sndseq` | 4 | シーケンサー（`src/audio/sndseq.c`、`SPEC_sound.md`）。次の出来事の時刻まで眠る（tickless） |
-| `lan` | 5 | LAN（`src/net/ecm.c`、2026-10-23）。ECM / AX88179 の手順と lwIP。**アプリ時間の中だけ**走る（アプリが起こして終わりを待つ。lwIP のヒープが PSRAM のため）。スタックは PSRAM 4KB |
-| `uart` | 6 | UART の受け取り（`src/input/uartcon.c`、2026-10-23）。受け取りの割り込み（0x60）がセマフォで起こし、遠隔コマンドの行とキーに分ける |
-| `usb` | 7 | TinyUSB と、その上の USB の処理（`usbkbd_task`、`src/input/usbhost.c`、2026-10-23）。USB の割り込みと 1ms ごとに起きる。スタック 2KB（実測の最高 792 B） |
-| `app` | 8 | アプリのループ（ファイラー・画面・遠隔コマンド・ZMODEM）。ループの間 `usb_lock` を持ち、描画の終わりを待つ間だけ手放して眠る |
-| `ruby` | 9 | Ruby（`src/ruby/rbrun.c`、2026-10-23）。実行の間だけある。スタックは PSRAM 32KB（キャッシュを通る窓） |
-| アイドル | 31 | |
+| `MB_NCORES` | `1`（ヘッダ） | カーネルが状態を持つコア数。CMake の `m33beatos` は `2` を PUBLIC で定義する。1 コアのホスト模擬器は 1、2 コアの模擬器は 2 でビルドする |
+| `MB_PRIOS` | `32` | 優先度の段数。0 がいちばん高い。`MB_PRIO_IDLE`（31）はアイドル専用 |
+| `MB_PREEMPT_LIMIT_NONE` | `0xFF` | プリエンプションを許可する優先度上限を置かない |
+| `MB_FOREVER` / `MB_NO_WAIT` | `-1` / `0` | 待ち時間の指定（無期限 / 待たない） |
+| `MB_BASEPRI` | `0x20` | カーネルの排他で止める割り込みの優先度。これより高い割り込みからカーネルの関数を呼ばない |
+| `MB_HAS_DCP` | `1` | DCP（コプロセッサ 4）の状態保存を行う。0 で保存を外す |
+| `MB_IDLE_STACK` | `256` 語 | コアごとのアイドルタスクのスタック |
+| `MB_ALARM_NUM_CORE0` / `_CORE1` | `0` / `1` | RP2350 の TIMER1 アラーム番号（コアごと） |
+| `MB_ALARM_IRQ_PRIO` / `MB_IPI_IRQ_PRIO` | `0x40` | RP2350 のアラーム割り込み・コア間割り込みの優先度 |
+| `MB_IPI_EXTERNAL` | `0` | 1 なら SIO_IRQ_BELL のハンドラをアプリが持ち、`mb_port_ipi_isr()` を呼ぶ |
 
-【追記 2026-11-06（コードと照らした）】10/23 のあとに増えたタスク:
+戻り値は `MB_OK` (0) のほか、`MB_TIMEOUT` (-1)、`MB_ERR_PARAM` (-2)、`MB_ERR_STATE` (-3)、`MB_ERR_ISR` (-4)、`MB_ERR_DELETED` (-5)、`MB_ERR_NOMEM` (-6)、`MB_ERR_INTR` (-7) を使います。
 
-| タスク | 優先度 | 中身 |
-|---|---|---|
-| `cdviz` | 3 | 音楽 CD のスペクトログラムの列を足す（`src/filer/fcdviz_task.c`、2026-10-30）。CD を見ている間だけ |
-| `filer` | 5 | ファイラー（`src/filer/ftask.c`、2026-11-03）。アプリ（`app` = 監督）がアプリ時間に「1 フレームぶん動け」と起こし、`usb_lock` を持って `filer_key` / `filer_app_time` を回して返す。スタックは PSRAM 16KB。言語へ移るときは終わらせる。LAN と同じ優先度 |
-| `compact` | 6 | SRAM のコンパクション（`src/mem/vmem.c`、2026-11-03）。頼まれたときだけ起きる。スタックは PSRAM 4KB |
-| `python` | 9 | MicroPython（`src/python/pyrun.c`）。Ruby と同じ段取り |
-| SGX のプログラムのタスク | 9 + prio | 外部実行ファイル・組み込みのアプリ（SG BASIC・SGCALC・TRACKER・シェル sgsh）。`prio` は 0〜20（`sgx.c` の `BASE_PRIO`） |
-| `sh pipe` / `sh bg` | 19 | シェルのパイプの段と、背景の仕事（`src/shell/sh_child.c`。SGX の `task_create` の prio 10） |
+## 3. 公開 API
 
-あわせて、SRAM・PSRAM のアリーナ（`vmem_*` / `pmem_*`）の入口は、2026-11-06 から 1 つのミューテックス `vmem` で守る（core1 のタスクから呼んだときだけ。
-`src/mem/vmem.c` の `ar_lock`）。
+公開ヘッダは `include/m33beatos.h` です。pico-sdk のロックを差し替える `include/pico_rtos_adapter.h` は任意で使います。
 
-**`usb_lock`**（2026-10-23）: TinyUSB とその上の層（USB ストレージ・FAT / exFAT / NTFS・CD・LAN の制御転送）を守る 1 つのミューテックス（入れ子にできる、
-優先度を貸す）。アプリは 1 周の間持つ。USB のタスクは `usbkbd_task` の間持つ。Ruby のファイル操作（`rbfs.c`）は口ごとに持ち、待つ間は**重なった段数ごと手放して**
-眠る（`usb_unlock_all` / `usb_relock`。1 段だけ返して眠ると持ったまま眠り、アプリと USB が止まった）。LAN のタスクは、アプリが手放した間に取る。
+### 初期化・起動
 
-core0 側の音の発音マネージャは RTOS ではなく、TIMER0 のアラーム 2（TIMER0_IRQ_2、優先度 0x80）で 2kHz に回す。
-
-以前の作りかけ（`~/Project/M33BEATOS`、動いていない）は**参考にだけした**。受け継いだ考え: タスクの置き場の先頭に sp と
-スタックの下限（PSPLIM 用）、EXC_RETURN で浮動小数点の保存を決める、DCP は初めて使ったときに捕まえる、ビットの表で優先度を選ぶ、
-持っているミューテックスの鎖で優先度の貸し出しを計算する、**プリエンプションを許可する優先度上限**という呼び名。
-受け継がなかったもの: 影の置き場の二重化、世話役のタスク、tick で数える時間切れの列。
-
-## ファイル
-| ファイル | 中身 |
+| API | 内容 |
 |---|---|
-| `src/rtos/m33beatos.h` | 公開の口（タスク・時間・ミューテックス・セマフォ・フラグ・列） |
-| `src/rtos/mb_kernel.c` | カーネル（機械に依らない） |
-| `src/rtos/mb_port.h` | 移植の層の口 |
-| `src/rtos/mb_port_m33.c` / `.S` | Cortex-M33 の共通部分（割り込みの禁止・最初のスタック・起動 / PendSV・SVC・UsageFault） |
-| `scripts/host_rtos/` | ホストの模擬器（ucontext・仮想の時計）とカーネルの試し |
-| `scripts/qemu_rtos/` | QEMU mps2-an505 の時計・アラーム・起動と、移植の層の試し |
-| `scripts/test_rtos.py` | 両方を回す（`test_all.sh` に入れた） |
+| `void mb_init(void)` | カーネルを初期化する。コアごとのアイドルタスクを作る。最初に 1 回呼ぶ |
+| `void mb_start(void)` | 呼んだコアで最初のタスクへ切り替える。戻らない |
+| `void mb_start_secondary(void)` | SMP でもう一方のコアを参加させて始める。戻らない |
+| `void mb_port_rp2350_init(void)` | RP2350 の移植層を初期化する。参加するコアごとに `mb_start` / `mb_start_secondary` の前に呼ぶ |
+| `unsigned mb_core_id(void)` | 呼んだコアの番号（`0 .. MB_NCORES-1`） |
+| `mb_task_t *mb_self(void)` | いま走っているタスク。割り込み・起動前は NULL |
+| `mb_task_t *mb_current(void)` | `MB_NCORES > 1` で、呼んだコアのいまのタスクを割り込みを一瞬止めて読む |
+| `mb_task_t *mb_task_first(void)` | すべてのタスクの鎖の先頭 |
+| `uint32_t mb_stack_unused(const mb_task_t *t)` | 塗りの残っているスタック量（バイト） |
 
-## スケジューラ
-- 優先度は 32 段（0 がいちばん高い）。31 はアイドルのタスク専用。実行できるタスクは優先度ごとの輪の列、空でない列はビットの表（`ctz` で選ぶ）
-- 高い優先度のタスクが実行できるようになれば、すぐにプリエンプションする（割り込みの中から起こしたときは、割り込みを抜けたとき）
-- 同じ優先度のタスクは到着順。**タイムスライスは同じ優先度にほかのタスクがいるときだけ**回す（`mb_set_slice_us` / タスクごとの `slice_us`。0 で回さない）
-- 【2026-12-13】**上位のタスクに割り込まれて同じタスクへ戻ったときは、スライスの期限を付け直さず残りを使う**（`slice_task` / `slice_until`。以前は戻るたびに付け直していたので、2ms ごとに起きるシェル・1ms ごとの USB がいると期限が来なかった）。**タスクごとのスライスは `mb_task_set_slice_us(t, us)`**。既定（`slice_default`）は 0 のまま、sgnano ではシェルから起こした子（Ruby・Python の子、SGX の子のプログラムのタスクとパイプの段。どれも 22）だけ 10ms。**同じ優先度のミューテックスの持ち主を待つときは、持ち主を列の先頭へ出して残りのスライスを渡す**（`owner_run_next`。手渡しで持ち主になったタスクが、CPU を使い切る同じ優先度のタスクのスライスを一回りずつ待ち、Ruby のヒープのロックが行列になった）
-- **tickless**: 周期の割り込みは無い。アラームは「いちばん近い時間切れ」と「スライスの終わり」の早い方にだけ張る（1 回きり）。時刻は 64 ビットの µs
-- 切り替えは PendSV（いちばん低い優先度）。カーネルの排他は BASEPRI（`MB_BASEPRI`、既定 0x20）。**これより高い優先度の割り込みはカーネルの関数を呼ばない**
+### タスク
 
-### プリエンプションを許可する優先度上限
-`mb_task_set_preempt_limit(t, limit, &old)`。t が走っている間、**優先度の値が limit より小さい（より高い）タスクにだけプリエンプションを許可する**。
-- limit は t の決めた優先度以下。`MB_PREEMPT_LIMIT_NONE` で外す（既定）。決めた優先度を limit より下げると、limit も一緒に下がる
-- limit から t のいまの優先度までのタスクは、t が待つ・終わる・`mb_yield` する・上限を緩めるまで待たされる
-- 上限を置いている間はタイムスライスを回さない
-- 上限より高いタスクにプリエンプションされたタスクは、その上限より高いタスクが居なくなったら、上限が待たせていたタスクより**先に**戻る
-  （プリエンプションされたタスクの鎖。入れ子でもよい）
-- 優先度の貸し出しでいまの優先度が上がったときは、上限は「上限の値といまの優先度の高い方」で働く
+| API | 内容 |
+|---|---|
+| `int mb_task_create(mb_task_t *t, const char *name, void (*entry)(void *), void *arg, void *stack, uint32_t stack_size, unsigned prio)` | タスクを作って実行可能にする。スタックは 256 バイト以上、`prio < MB_PRIOS` |
+| `void mb_task_exit(void)` | 自分を終える。タスクの関数から戻っても同じ。ミューテックスを持ったまま終わると panic |
+| `int mb_task_delete(mb_task_t *t)` | ほかのタスクを消す。ミューテックスを持っていれば断る。ほかのコアで走っている場合は降りるまで待つ |
+| `int mb_task_suspend(mb_task_t *t)` | タスクを止める。ミューテックスを持っている・待っている場合は断る |
+| `int mb_task_resume(mb_task_t *t)` | 止めたタスクを再開する |
+| `int mb_task_set_prio(mb_task_t *t, unsigned prio)` | 決めた優先度を変える。貸し出し分と上限を計算し直す |
+| `int mb_task_set_preempt_limit(mb_task_t *t, unsigned limit, unsigned *old)` | プリエンプションを許可する優先度上限を設定する |
+| `int mb_task_set_affinity(mb_task_t *t, uint32_t mask)` | SMP: 走ってよいコアのビットを設定する。`MB_CORE0` / `MB_CORE1` / `MB_CORE_ANY` |
+| `uint32_t mb_task_get_affinity(const mb_task_t *t)` | affinity を返す |
+| `void mb_task_set_slice_us(mb_task_t *t, uint32_t us)` | タスクごとのタイムスライス（0 で既定に戻す） |
+| `void mb_set_slice_us(uint32_t us)` | 既定のタイムスライス（0 = 回さない） |
+| `uint32_t mb_task_set_stack_limit(uint32_t limit)` | いまのタスクのスタック下限（PSPLIM）を替える |
 
-## ミューテックスと優先度の貸し出し
-- 持ち主だけが返せる。同じタスクは重ねて取れる（数を持つ）。持ったまま終わると止める（panic）
-- 待ちは優先度の順。返すときは待ちのいちばん高いタスクへ**直接手渡す**
-- **優先度の貸し出し**: 持ち主のいまの優先度 = 決めた優先度と、持っている全ミューテックスの待ちのいちばん高い優先度の高い方。
-  待っている先の持ち主へ順にたどる（鎖。深さ 16 まで。輪になった待ちでも止まらない）。時間切れ・タスクを消す・返すで計算し直して戻す
-- 時間切れ付きで待てる（`MB_NO_WAIT` / µs / `MB_FOREVER`）
+### 時間
 
-## ほかの同期
-- セマフォ（上限つき、割り込みから `mb_sem_give_isr`）・フラグ（ANY / ALL / CLEAR、割り込みから `mb_flags_set_isr`）・
-  列（決まった大きさの項目、両側で待てる。割り込みから `mb_queue_send_isr`、待たない）
-- 待ちの結果は `MB_OK` / `MB_TIMEOUT` / `MB_ERR_*`
+| API | 内容 |
+|---|---|
+| `uint64_t mb_now_us(void)` | 64 ビットの現在時刻（µs） |
+| `int mb_sleep_us(int64_t us)` | 眠る。0 以下なら `mb_yield()`。シグナルで起きたら `MB_ERR_INTR` |
+| `int mb_sleep_until(uint64_t at_us)` | 指定時刻まで眠る |
+| `int mb_pause(void)` | シグナルが来るまで眠る |
+| `void mb_yield(void)` | 同じ優先度のタスクへ順を回す。上限で待たせているタスクがいれば譲る |
 
-## 切り替えで保存するもの（3 段）
-| 段 | いつ | 何を |
+割り込みの中（`mb_port_in_isr()`）や PRIMASK で割り込みを止めている間は眠れず、`MB_ERR_ISR` を返します（`mb_sleep_us` / `mb_pause` / ミューテックス / セマフォ / フラグ / 列 / 関所待ち）。
+
+### ミューテックス・短い排他
+
+| API | 内容 |
+|---|---|
+| `void mb_mutex_init(mb_mutex_t *m, const char *name)` | 初期化 |
+| `int mb_mutex_lock(mb_mutex_t *m, int64_t timeout_us)` | 取得。同じタスクは重ねて取れる。待ちは優先度順 |
+| `void mb_mutex_lock_always(mb_mutex_t *m)` | `MB_ERR_INTR` ならやり直す取れ方（ヘッダの inline） |
+| `int mb_mutex_unlock(mb_mutex_t *m)` | 返す。持ち主だけが返せる。待ちがいればいちばん高いタスクへ直接手渡す |
+| `uint32_t mb_lock(void)` / `void mb_unlock(uint32_t saved)` | カーネルロックを取る・返す短い排他。中で待たない |
+
+### セマフォ・フラグ・列
+
+| API | 内容 |
+|---|---|
+| `mb_sem_init` / `mb_sem_take` / `mb_sem_give` / `mb_sem_give_isr` | 上限付きセマフォ。待ちがいれば直接渡す |
+| `mb_flags_init` / `mb_flags_wait` / `mb_flags_set` / `mb_flags_set_isr` / `mb_flags_clear` | ビットの待ち。`MB_FLAGS_ANY` / `MB_FLAGS_ALL` / `MB_FLAGS_CLEAR` |
+| `mb_queue_init` / `mb_queue_send` / `mb_queue_send_isr` / `mb_queue_recv` | 固定長の項目を写して渡す列。両側で待てる。`*_isr` は待たない |
+
+### シグナル
+
+| API | 内容 |
+|---|---|
+| `int mb_kill(mb_task_t *t, int sig)` | シグナルを送る（タスク・割り込みから） |
+| `int mb_signal(int sig, mb_sighandler_t h)` | いまのタスクの受け方（`MB_SIG_DFL` / `MB_SIG_IGN` / 関数） |
+| `int mb_sigprocmask(int how, uint32_t set, uint32_t *old)` | 止めるシグナルの変更（`MB_SIG_BLOCK` / `UNBLOCK` / `SETMASK`） |
+| `uint32_t mb_sigpending(void)` | 届いて未処理のシグナル |
+| `int mb_sigwait(uint32_t set, int64_t timeout_us, int *sig)` | 指定のシグナルを同期で待つ |
+| `void mb_sig_deliver(void)` | 届いているシグナルを処理する（移植層・タスクの中から） |
+
+### QMI の印と関所
+
+| API | 内容 |
+|---|---|
+| `void mb_task_set_qmi(mb_task_t *t, bool always)` | いつも印を付ける（bit1）。スタックが QMI の先なら作成時に自動で付く |
+| `void mb_gate_clear_qmi_self(void)` | いまのタスクの一時印（bit0）を下ろす |
+| `bool mb_gate_touched(void)` | MemManage から呼ぶ。閉じている間に印の無いタスクが触ったら印を付けて眠る |
+| `bool mb_gate_close_isr(void)` | 関所を閉じる。すべての参加コアのいまのタスクに印が無ければ true |
+| `void mb_gate_open_isr(void)` | 関所を開く。待っているタスクを起こして選び直す |
+| `bool mb_gate_closed(void)` | 関所の状態 |
+| `int mb_gate_wait(int64_t timeout_us)` | 関所が開くまで待つ |
+| `void mb_gate_set_hook(void (*hook)(void))` | 両コアとも安全になったときに呼ぶフック |
+
+### プロファイル
+
+| API | 内容 |
+|---|---|
+| `int mb_prof_start(uint32_t period_us, unsigned prio, void *stack, uint32_t stack_size)` | 数える役のタスクを作る。`period_us` ごとに全タスクの回数・走った時間・状態を環へ書く |
+| `void mb_prof_count(void)` | 呼んだタスクの回数を 1 つ数える（inline） |
+| `void mb_prof_app_time(void)` | 実機で、数える役が取った写しを環へ書く（アプリ時間に呼ぶ） |
+| `extern mb_prof_t *mb_prof` | 環とタスクの一覧（`MB_PROF_SLOTS=100`、`MB_PROF_TASKS=10`） |
+| `extern volatile uint32_t mb_kernel_switches` | カーネル全体の切り替え回数 |
+
+## 4. スケジューラ
+
+- 実行できるタスクは優先度ごとの輪の列にあり、空でない優先度はビットの表で持つ。選ぶときはいちばん低いビット（最高の優先度）から探す。
+- 高い優先度のタスクが実行できるようになれば、すぐにプリエンプションする。割り込みの中で起こしたときは割り込みを抜けたところ（PendSV）で切り替わる。
+- 同じ優先度のタスクは到着順に並ぶ。タイムスライスは、そのコアで同じ優先度のほかのタスクが走れるときだけ回す。既定は 0（回さない）。
+- タスクごとのスライスは `mb_task_set_slice_us()` で決める。上位のタスクに割り込まれて同じタスクへ戻ったときは、期限を付け直さず残りのスライスを使う（コアごとの `slice_task` / `slice_until`）。
+- 同じ優先度のミューテックスの持ち主を待つときは、持ち主を列の先頭へ出して残りのスライスを渡す（`owner_run_next`）。
+- **tickless**: 周期の割り込みは無い。アラームは「いまのコアのスライスの終わり」と「全体の時間切れの列のいちばん近い期限」の早い方にだけ張る（1 回きり）。時刻は 64 ビットの µs。
+- 切り替えは PendSV（いちばん低い優先度）。カーネルの排他は BASEPRI（`MB_BASEPRI`、既定 `0x20`）。これより高い優先度の割り込み（値が小さい）からカーネルの関数を呼ばない。
+
+### 4.1 プリエンプションを許可する優先度上限
+
+`mb_task_set_preempt_limit(t, limit, &old)`。`t` が走っている間、優先度の値が `limit` より小さい（より高い）タスクにだけプリエンプションを許可します。
+
+- `limit` は `t` の決めた優先度以下。`MB_PREEMPT_LIMIT_NONE` で外す（既定）。
+- `limit` から `t` のいまの優先度までのタスクは、`t` が待つ・終わる・`mb_yield()` する・上限を緩めるまで待たされる。
+- 上限を置いている間はタイムスライスを回さない。
+- 上限より高いタスクにプリエンプションされたタスクは、その上限より高いタスクが居なくなったら、上限が待たせていたタスクより先に戻る（プリエンプションされたタスクの鎖。入れ子でもよい）。
+- 優先度の貸し出しでいまの優先度が上がったときは、上限は「上限の値といまの優先度の高い方」で働く。
+
+### 4.2 時間切れと割り込み
+
+- 待ちの列は優先度の順、時間切れの列は期限の順。同じ期限は先に入れたものが先に処理される。
+- アラームの割り込みは時間切れのタスクを起こし、スライスが切れていれば同じ優先度の列の末尾へ回して切り替える。
+- 割り込みの中や PRIMASK で割り込みを止めている間は眠らない。眠ろうとすると `MB_ERR_ISR` を返す（PendSV が走れず列が壊れるのを防ぐ）。
+
+## 5. ミューテックスと優先度貸し出し
+
+- ミューテックスは持ち主だけが返せる。同じタスクが重ねて取れる（`count` を持つ）。持ったまま終わると panic する。
+- 待ちの列は優先度の順。返すときは待ちのいちばん高いタスクへ直接手渡す。
+- **優先度の貸し出し**: 持ち主のいまの優先度 = 決めた優先度と、持っている全ミューテックスの待ちのいちばん高い優先度の高い方。待っている先の持ち主へ順にたどる（鎖。深さ 16 まで。輪になった待ちでも止まらない）。時間切れ・タスクを消す・返す・待つのをやめる（シグナル）で計算し直して戻す。
+- 持ち主がミューテックスを持っている間は、終わるシグナル（`SIGKILL` など）・`SIGSTOP` の処理を手放すまで待つ。手放したときに `mb_mutex_unlock()` からシグナル処理へ入る。
+- 時間切れ付きで待てる（`MB_NO_WAIT` / µs / `MB_FOREVER`）。
+
+## 6. ほかの同期
+
+- セマフォ: 上限付きの数。待ちがいれば `mb_sem_give()` は待ちのいちばん高いタスクへ直接渡す。
+- フラグ: ビットの集合。`MB_FLAGS_ANY` / `MB_FLAGS_ALL` / `MB_FLAGS_CLEAR` を指定して待つ。`mb_flags_set()` は条件を満たす待ちを起こす。
+- 列: 決まった大きさの項目を `memcpy` で渡す。満杯なら送り側、空なら受け側が待つ。割り込みからは `mb_queue_send_isr()`（待たない。満杯なら `MB_TIMEOUT`）。
+- これらの待ちも割り込みの中・PRIMASK 中は `MB_ERR_ISR` を返す。
+
+## 7. シグナル
+
+番号は 1〜31（`MB_SIGHUP` など POSIX に倣う。`MB_NSIG = 32`）。
+
+- `mb_kill(t, sig)` で送る（タスクからも割り込みからも）。待っている・眠っているタスクはその待ちを `MB_ERR_INTR` で終えて起きる。走っているタスクは次にそのタスクへ切り替わるときに処理する（自分に送ったとき・止めていたものを外したときはその場で）。
+- 受け方は `mb_signal(sig, h)`。`MB_SIG_DFL`（既定）、`MB_SIG_IGN`（捨てる）、関数。関数はタスクに 1 つで、番号で振り分ける。別の関数へ付け替えることはできない。
+- `mb_sigprocmask()` で止められる。`SIGKILL`・`SIGSTOP` は止められず、受け方も変えられない。
+- `mb_sigwait(set, timeout_us, &sig)` で同期して受け取れる。`mb_pause()` はシグナルが来るまで眠る。
+- 既定の動き: `SIGKILL`・`SIGTERM`・`SIGINT` などはタスクを終わらせる。`SIGSTOP` は止める（`SIGCONT` または `mb_task_resume()` で戻る）。`SIGCHLD`・`SIGURG`・`SIGWINCH`・`SIGCONT`（止まっていないとき）は捨てる。
+- ハンドラはタスクのスタックに枠を積んで呼ぶ。ハンドラの間はその番号を止める。移植層が切り替えのときに `mb_port_sig_inject()` で枠を積み、M33 では戻りの SVC 1 で元の続きへ戻る（ハンドラが DCP を使っても元の状態に戻す）。
+
+## 8. QMI の印と関所
+
+QMI（フラッシュ・PSRAM）に触るタスクを、関所が閉じている間だけ止めます。
+
+- タスクの印 `qmi`: bit0 = 触った（自分から待つ・眠ると下ろす）、bit1 = いつも（`mb_task_set_qmi(t, true)`、またはスタックが QMI の先なら `mb_port_stack_qmi()` により作成時に付く）。
+- 関所が閉じている間、`mb_kernel_pick()` は印の無いタスク（とアイドル）だけを優先度の順に選ぶ。スライスは回さず、プリエンプションの上限の鎖は見ない。
+- `mb_gate_close_isr()`: いま走っているタスクに印が無ければ true。印のあるコアには選び直しを頼む。SMP では両コアとも印の無いタスクになるまで待つ。
+- 切り替えで両コアとも印の無いタスクになったとき、`mb_gate_set_hook()` のフックを 1 回呼ぶ。
+- `mb_gate_open_isr()`: 関所を開き、待っていたタスクを起きして選び直す。
+- 閉じている間に印の無いタスクが QMI に触ると MemManage になる。受け口から `mb_gate_touched()` を呼ぶと、印を付けて関所が開くまで眠らせる（念のため 5ms の上限つき）。触った命令は開いてからやり直す。眠れない場所なら false を返す。
+- `mb_gate_wait(timeout_us)` は関所が開くまで眠る。`mb_gate_closed()` で状態を調べられる。
+
+## 9. コンテキスト保存と保護
+
+| 段 | いつ | 何を保存するか |
 |---|---|---|
-| 1. 整数 | いつも | r4〜r11 と EXC_RETURN（PendSV）。r0〜r3・r12・lr・pc・xPSR はハード |
-| 2. 単精度の浮動小数点 | タスクが浮動小数点を使ったときだけ（EXC_RETURN の bit4 = 0） | s16〜s31（PendSV）。s0〜s15・FPSCR はハードが遅延で（FPCCR の ASPEN・LSPEN） |
-| 3. 倍精度の計算機構 DCP（CP4） | タスクが DCP を使ったときだけ（タスクの印 `cop` の bit0） | X・Y・EF（SDK と同じ `PXMD`・`PYMD`・`REFD` / `WXMD`・`WYMD`・`WEFD`） |
+| 1. 整数 | いつも | r4〜r11 と EXC_RETURN（PendSV）。r0〜r3・r12・lr・pc・xPSR はハードが積む |
+| 2. 単精度 FP | タスクが浮動小数点を使ったときだけ | s16〜s31（PendSV）。s0〜s15・FPSCR はハードの遅延保存（FPCCR の ASPEN・LSPEN） |
+| 3. DCP（CP4） | タスクが DCP を使ったときだけ | X・Y・EF の 6 語（`mb_task_t.dcp[6]`） |
 
-- DCP の印: 印の無いタスクでは CPACR の CP4 を止めておく。初めて使うと UsageFault（NOCP）になり、印を付けて CP4 を許し、同じ命令からやり直す。
-  印のあるタスクでまた NOCP なら本物の誤り（CPACR を読んで決めないのは、実装されていないコプロセッサのビットが読むと 0 の機械があるため）
-- スタックの下限は PSPLIM（タスクごと）。あふれは UsageFault（STKOF）で捕まる
+- DCP の印: 印の無いタスクでは CPACR の CP4 を止めておく。初めて使うと UsageFault（NOCP）になり、印を付けて CP4 を許し、同じ命令からやり直す。印のあるタスクでまた NOCP なら本物の誤りとして扱う。
+- タスクのスタック下限は PSPLIM に入れる（`mb_task_t.splim`、`mb_task_set_stack_limit()`）。あふれは UsageFault（STKOF）で捕まる。
+- タスクのスタックは起動時に `MB_STACK_FILL`（`0xA5A5A5A5`）で塗り、`mb_stack_unused()` で残りを調べられる。
 
-## 移植の層（`mb_port.h`）
-`irq_save` / `irq_restore`（入れ子にできる）、`pend_switch`、`in_isr`、`now_us`、`alarm_set` / `alarm_cancel`、`task_init`、`start`、`idle`、`panic`。
-時計とアラームは機械ごと（QEMU は CMSDK のタイマー 2 つ、実機は TIMER1 のアラームの予定）。
+## 10. プロファイル
 
-## 試し（`scripts/test_rtos.py`）
-1. **ホストの模擬器**: 場面 19（プリエンプション・tickless の眠り・スライス・ミューテックスの基本・貸し出し・その鎖・時間切れで戻す・手渡しの順・
-   割り込みからのセマフォ・フラグ・列・一時停止・輪になった待ち・**プリエンプションを許可する優先度上限**（基本・スライス・譲る・貸し出しとの組・入れ子））と、
-   乱数で 8 タスク・3 ミューテックス・セマフォ・割り込み・優先度の変更・一時停止・上限の変更を混ぜた 40 通り。毎回カーネルの中の決まりを確かめる
-   （列とビットの表・期限の順・貸し出しの計算・待ちの順・**走っているタスクより上限を越えて高いタスクが待たされていない**）。約 580 万の確かめ。ASan / UBSan つき
-2. **QEMU mps2-an505**（`-icount`）: 整数のレジスタ（スライスで何度も切り替え）・浮動小数点の遅延保存（s0〜s31、高い優先度の浮動小数点のタスクが割り込む）・
-   貸し出し・起きる遅れ（最大 6µs）・DCP の使い始めの印（QEMU に CP4 が無いので印と捕まえ方だけ）・プリエンプションを許可する優先度上限・PSPLIM のあふれ
+- `mb_prof_start(period_us, prio, stack, stack_size)` が数える役のタスクを作る。`MB_PROF_SLOTS = 100` 周期、`MB_PROF_TASKS = 10` 列ぶんの環を `mb_prof` に持つ。
+- 各周期で、全タスクの「走り出した回数」「`mb_prof_count()` の回数」「走った割合（0.5% 単位、`MB_PROF_RUN_FULL = 200`）」「その時点の状態」と、カーネル全体の切り替え回数を書く。
+- 実機（`PICO_ON_DEVICE`）では、数える役は SRAM に写しを取るだけで、環へ書くのは `mb_prof_app_time()` から行う。ホストではその場で書く。
+- 数える役は高い優先度で時間で起きるため、ほかのタスクが固まっても止まる直前まで記録が残る。
 
-3. **実機**（`scripts/rp2350_rtos/`、sgnano とは別の小さなファーム。core1 で M33BEATOS、結果は UART）: QEMU と同じ試しに、
-   実機だけの確かめ（CPACR の CP4 が使う前は 0・使ったあとは 3・使わないタスクでは 0）と、**DCP の中身の保存**（倍精度の計算 3 つを、
-   1 つずつ走らせた答えと、20µs のスライス + 50µs ごとに倍精度を使う高い優先度のタスクで混ぜた答えで比べる。切り替え 3,707 回で一致）。
-   起きる遅れは最大 4µs。**`-DMB_HAS_DCP=0`（DCP の保存を外す）では、この比べが失敗する**のを確かめた（試しが誤りを見つけられる）
-   ```
-   cmake -S scripts/rp2350_rtos -B build_rtos -G Ninja -Dpicotool_DIR=$PWD/build/_deps/picotool && ninja -C build_rtos
-   scripts/flash_swd.sh build_rtos/rtos_test.elf     # 終わったら scripts/flash_swd.sh で sgnano に戻す
-   ```
+## 11. SMP
 
-## 移植の層（RP2350、`src/rtos/mb_port_rp2350.c`）
-- 時計は TIMER1 の 64 ビットの数（µs）、アラームは TIMER1 の 1 番（0 番は Ruby の tick）。優先度 0x40
-- core1 は例外の表の写し（VTOR）を持ち、PendSV・SVC・UsageFault はそこにだけ入れる（core0 の Ruby も PSP で走るので、同じ表だと core0 の誤りまで受けてしまう）
+1 コア構成と 2 コア SMP 構成を同じカーネルで扱います。SMP のスケジューリング、カーネルロック、IPI、RP2350 移植層の詳細は [SMP.md](SMP.md) を参照してください。
 
-**統合**（2026-10-17）: 下の節のとおり。アプリはいままでのループを 1 つのタスク（優先度 8）で回す。USB を別のタスクに分けるのはまだ（割り込みの中の長い仕事をタスクへ回すのと一緒に）。
+- タスクは `affinity`（走ってよいコアのビット。既定は `MB_CORE_ANY`）と `on_core`（いま走っている・切り替え中のコア。無ければ -1）を持つ。
+- 実行可能なタスクはコアで共有する 1 つの列にあり、各コアは自分の affinity に合い、ほかのコアで走っていないタスクから選ぶ。
+- `mb_task_set_affinity()` で固定できる。走っているコアが外れたタスクは追い出される。
+- コア間の切り替えの依頼は SIO の doorbell（IPI）で行う。1 コアだけを参加させる構成でも同じ API で動く（詳細は SMP.md）。
 
-## sgnano への統合（2026-10-17。計画のとおりに入れた。実測は docs/notes/video.md の同じ日付の節）
-- **描画の分担の模擬** `scripts/test_pairs_rtos.py`（`test_all.sh` に入れた）: core0 はいつも描き予約もする。core1 の手伝いのタスクは、表示の余裕が
-  **12 ラインを切ったら**（core0 のライン割り込みが doorbell で起こす）描き、**20 ライン以上に戻ったら**眠る。手伝いは予約しない。
-  モード 5（82/87µs）で underrun 0・core1 が描く時間 約 27%（いつも描く形では 63%）。104µs・120µs のペアでも 0。
-  **割り込みの中で 400µs の仕事をすると underrun が出る** -> USB の長い仕事（epx の裏転送の受け口など）は手伝いより低いタスクへ回す。1 ペアの間だけ割り込みを止める必要は無かった
-- 段取り:
-  1. core0: クロック・PSRAM・映像・テキスト・音源の初期化のあと、描画のループ（スレッドモード、`__wfe`、ライン割り込みの `__sev`）。予備IRQ の描画はやめる
-  2. core1: `multicore_launch_core1_with_stack`（割り込み用に小さい MSP）-> `mb_port_rp2350_init` -> タスク: 描画の手伝い（優先度 0）・アプリ（いまのループそのまま。
-     スタックはリンカが core1 に取ってある 4KB）。USB・UART・Ruby の tick・ADC の初期化はアプリのタスクの中で（割り込みは呼んだコアにつながるため）
-  3. **表示経路の作り直し（`vga_start` / `vga_recover` / `screen_set_mode` の中のライン割り込みの有効・無効）は core0 で**: NVIC は自分のコアからしか触れないので、
-     core1 からは郵便受けで core0 の描画のループに頼んで待つ。`render_stop` は core0 のループと手伝いの両方が止まるのを待つ
-  4. 待たせる向きを逆に: core0 が取得の間 core1 を待たせる（doorbell、core1 の SIO_IRQ_BELL は手伝いを起こすのと共用、優先度 0x40）。手伝いが描いている間は待たせない
-  5. Ruby の `call_on_stack`（`src/ruby/rbrun.c:435`）は PSP・PSPLIM を自分で替える: タスクの中では SPSEL はもう 1。PendSV が戻すときに置き場の splim を使うので、
-     **いまのタスクのスタックの下限を替える口（`mb_task_set_stack_limit`）**を足し、call_on_stack から使う
-  6. 音: 出力は DMA だけで CPU の割り込みは無い。ADC の入力（DMA_IRQ_1）を core0 に置くかは決める
+## 12. 移植層と RP2350
 
-- 入れたあとで分かったこと: 開始の判断の排他をスピンロックに、アプリ時間をはみ出している間も取得の間 core1 を待たせる、RGB555 も取得の間だけ待たせる、
-  pico-sdk の doorbell の取り方の不具合（両コアの分で取る）。ADC の入力（DMA_IRQ_1）は core1 のまま（アプリが始めるので）
+カーネルは `src/mb_port.h` の移植層だけを使います。
 
-## 2026-10-23 追記: タスクを増やしたときの決まりと、プロファイル
-### pico-sdk のロックの差し替え（`src/rtos/pico_rtos_adapter.h`・`mb_pico_adapter.c`）
-- CMake の `PICO_CONFIG_RTOS_ADAPTER_HEADER` でこのヘッダを差し込む。SDK の既定は「持ち主 = コアの番号」「待つ = `__wfe`」で、core1 の 2 つのタスクが
-  printf の排他などを取り合うと見分けられず、高いタスクが `__wfe` で空回りする間、持っている低いタスクに順番が回らなかった
-- 持ち主は、core0 = 0、core1 の割り込みと RTOS の前 = 1、core1 のタスク = そのタスクの番地。core1 のタスクの待ちは 20µs の眠り、ほかは今までどおり `__wfe`
-- TinyUSB は `CFG_TUSB_OS = OPT_OS_PICO` なので、TinyUSB の中の排他も同じ差し替えを通る
+| 移植層の関数 | 内容 |
+|---|---|
+| `mb_port_irq_save` / `mb_port_irq_restore` | カーネルの排他（BASEPRI。SMP ではコア間スピンロックも取る。入れ子可） |
+| `mb_port_pend_switch` | PendSV を立てる |
+| `mb_port_ipi` / `mb_port_ipi_isr` | SMP: ほかのコアへ切り替えを頼む / IPI の受け口 |
+| `mb_port_relax` | ほかのコアを待つ間の一息（弱いシンボル、既定期間は何もしない） |
+| `mb_port_irq_mask` / `mb_port_irq_unmask` / `mb_port_irqs_masked` | 現在のタスクを安全に読む・眠れるかの判定 |
+| `mb_port_in_isr` / `mb_port_core` | 割り込みの中か / 呼んだコアの番号 |
+| `mb_port_now_us` / `mb_port_alarm_set` / `mb_port_alarm_cancel` | 64 ビットの µs 時刻と 1 回きりのアラーム |
+| `mb_port_task_init` / `mb_port_start` / `mb_port_idle` / `mb_port_set_stack_limit` | 最初のスタック・起動・アイドル・PSPLIM |
+| `mb_port_sig_inject` | シグナルを処理する枠をタスクのスタックに積む |
 
-### 割り込みを止めた中では眠らない（カーネル）
-- `mb_sleep_us` / ミューテックス / セマフォ / フラグ / 列の待ちは、**割り込みの中か、割り込みが止まっている（PRIMASK）とき、眠らずに `MB_ERR_ISR`**（`cant_block`）
-- 止まっていると切り替えの PendSV が走れず、眠ったつもりのタスクが走り続け、次に眠るとき同じタスクをもう一度列に入れて時間切れの列が壊れた（実機: 起きる時刻を過ぎても起こされない）
-- 移植の層に `mb_port_irqs_masked()` を足した（ホストの模擬器は常に false）。pico-sdk のロックの差し替えと TinyUSB の待ち（`tusb_time_delay_ms_api`）も、止まっていれば眠らない
+### Cortex-M33 共通（`port/m33/`）
 
-### プロファイル（`src/rtos/mb_prof.c`、`m33beatos.h` の「プロファイル」の節）
-- 数える役のタスク（`mb_prof_start(周期, 優先度, スタック)`、sgnano では 1 秒・優先度 1・SRAM 1KB）が、周期ごとに全タスクについて
-  **走り出した回数・`mb_prof_count()` の回数・走った割合（0.5% 単位）・その時点の状態**を、100 周期の環 `mb_prof` に書く（10 列まで、約 6.7KB）。
-  カーネル全体の切り替えの回数も（`mb_kernel_switches`）
-- 数える役は高い優先度で時間で起きるので、**ほかのタスクが固まっても止まる直前まで残る**。走った時間は、そのとき走っていたタスクに割り込みの時間も付く
-- `mb_prof_count()` は各タスクのループに入れた（アプリの 1 周・USB の 1 回・LAN・UART・シーケンサー・描画の手伝いのペア・Ruby のスライス）
-- 読む道具 `scripts/mbprof.py [elf] [-n 周期の数]`（SWD で止めずに読む）。周期は `mb_prof.period_us` を書き換えれば次から効く。あとでタスクマネージャから読む
-- 試し: ホストの模擬器の場面 20（10ms の周期で、2ms 計算して 3ms 眠るタスクが 2 回・40% と数えられるか）
+- `mb_port_m33.c`: BASEPRI による排他（`MB_BASEPRI`）、PendSV の要求、PRIMASK の読み書き、PSPLIM、アイドルの `wfi`、シグナル枠の注入と SVC 1 での復帰、最初のスタックの作成、ベクタ設定と起動。
+- `mb_port_m33.S`: PendSV（整数・単精度 FP・DCP の保存と復元）、SVC（最初の起動とシグナル復帰）、UsageFault（DCP の初回 NOCP の印付けと PSPLIM の STKOF 処理）。
+- スタックはタスクごとに呼び出し側が用意する。アイドルのタスクはコアごとに 1 つ。
 
-### タスクにしてから見つけたこと（実機）
-- **キーが無いの取り違え**: `uartcon` は「キーが無い」を -1、SDK は `PICO_ERROR_TIMEOUT`（-2）で返す。-2 とだけ比べていて、前のキーの形を毎周ファイラーへ渡していた
-  （F5 を 1 回押すと区画の読み直しが毎フレーム）。負の値は全部「無い」にした
-- **`tuh_task` が抜けない**: 列挙中の機器が答えないまま、ほかの機器のつながりの知らせを積み直し続け、USB のタスクが CPU を使い切った（プロファイルで USB 99.5%・アプリ 0%）。
-  TinyUSB の知らせの列の取り出しを `--wrap=tu_fifo_read` で包み、1 回の `tuh_task` が 50ms を越えたら空と返す（`src/input/usbfix.c`、`docs/notes/usb.md`）
+### RP2350（`port/rp2350/`）
 
-### タスクの取り合いの模擬（`scripts/host_rtos/test_tasks.c`、`test_rtos.py` から）
-- 本物のカーネルと数える役を仮想の時計の上で走らせ、sgnano の core1 のタスク（アプリ 8・USB 7・LAN 5・Ruby 9・UART 6・描画の手伝い 0・数える役 1）を、
-  実機の段取り（`main.c` のループ・`usbhost.c` の USB のタスク・`ecm.c` の LAN の起こし方・`rbfs.c` の手放し方）と `usb_lock` で並べる。ASan は付けない（10 倍以上遅い）
-- 場面: (1) ふだん（機器の出入り・列挙の 450ms の眠り、20 通り x 8 秒）、(2) 列挙中の機器が答えない（知らせが回り続ける、10 通り）、
-  (3) わざと壊した版: `tuh_task` を抜けさせない、(4) わざと壊した版: Ruby が待つとき 1 段だけ返して眠る（I/O の終わりは USB のタスクが受ける形）。
-  (3)(4) はアプリが止まるのを検出できることを確かめる
-- 見るもの: アプリのループの止まりの最大（ふだん 459ms = 列挙の眠り、答えない機器 55ms）・各タスクが進むか・Ruby が `usb_lock` を持ったまま眠らないか・
-  LAN がアプリ時間の外で走らないか・数える役の回数が実際の回数と合うか
-- **見つけて直したもの**: (2) で、50ms で抜けさせても USB のタスクがすぐまた回って、アプリと Ruby が 2 秒近く走れなかった -> 抜けさせる長さを 5ms に、
-  抜けたら 2ms 眠る（`usbhost.c`）。数える役が最初の 1 周期の回数を捨てていた -> 数え始めのときにいるタスクはそこで控え、あとからできたタスクは 0 から（`mb_prof.c`）
+- 時計は TIMER1 の 64 ビット値（µs）。アラームは TIMER1 のアラーム 0 / 1 をコアごとに使う（`MB_ALARM_NUM_CORE0/CORE1` で変更可）。遠い期限は 2^30 µs で頭打ちにし、早く起きたらカーネルが張り直す。
+- 参加するコアごとに `mb_port_rp2350_init()` を呼ぶ。例外の表の写し（`core_vectors[2][128]`、512 バイト境界）を作って VTOR を差し替え、PendSV・SVC・UsageFault と、そのコアのアラーム・IPI のハンドラを入れる。
+- SMP（`MB_NCORES > 1`）では SIO の doorbell を `multicore_doorbell_claim_unused(0x3, true)` で取り、`MB_IPI_EXTERNAL=0` なら SIO_IRQ_BELL に専用ハンドラ `mb_port_ipi_isr` を各コアの写しの表へ入れる。アプリが SIO_IRQ_BELL を持つ場合は `MB_IPI_EXTERNAL=1` にして、アプリのハンドラから `mb_port_ipi_isr()` を呼ぶ。
+- 弱いシンボル `mb_crash_note` は異常終了の記録用にアプリが差し替えられる。`mb_port_fault` は既定で panic し、`mb_port_fault_recover` / `mb_fault_resume_pc` でタスクを続けさせる口も用意する。
 
-## 2026-10-31 追記: 関所（gate）と、FB の取得の間の待たせ（ユーザー指示: 空回りをやめてイールドに）
-- **API**（`m33beatos.h`）: `mb_task_set_gate_ok(t, ok)`・`mb_gate_close_isr()`・`mb_gate_open_isr()`・`mb_gate_closed()`・`mb_gate_set_hook(fn)`。
-  閉じている間 `mb_kernel_pick` は `gate_ok` の印のあるタスクを優先度の順に選ぶ（無ければアイドル。プリエンプションの上限の鎖は見ず、スライスも回さない）。
-  `close` はいまのタスクに印があれば true、無ければ切り替えを頼んで false。切り替えで印のあるタスクを選んだときに hook を呼ぶ（PendSV が前のタスクを保存した後）。
-  `open` は選び直しを頼む。試しはホストの模擬器の場面 21（`test_kernel.c` の `test_gate`、不変の条件も「閉じている間は印のあるタスクだけ」に）
-- **使い方**（`src/video/render.c` の `park_gate`）: core0 が PSRAM の FB を取る間（`render_park_on`）、以前は core1 を doorbell の割り込みの中で空回りさせていた。
-  いまは doorbell で関所を閉じ、取り終えたら core0 がもう一度 doorbell を鳴らして開ける。印のあるタスク: アイドル・描画の手伝い・USB・UART の受け取り
-  （Ruby・Python・SGX・アプリ・LAN・シーケンサー・数える役・CD の可視化には付けない）。Ruby の tick（フラッシュの `mrb_tick`）は閉じている間 NVIC で止める（`rb_tick_gate`）
-- **MPU の安全装置**: 印のあるタスクにも QMI に触る道があった（USB のタスクがファイルの中身を SRAM の受け場から PSRAM へ `memcpy`）。閉じている間は core1 の MPU を入れ
-  （区画は ROM・SRAM・周辺の 3 つだけ、PRIVDEFENA = 0 なのでフラッシュ・PSRAM の 0x10000000〜0x1FFFFFFF は触れない）、触ったら MemManage（優先度 0）の中で
-  取得が終わるまで空回りで待ち（上限 2ms）、MPU を外してやり直す。返事（`park_ack`）は MPU を入れたあと。数と PC は `render_qg_faults`・`render_qg_fault_us`・`render_qg_pc[16]`
-- SWD で `render_park_yield` に 0 を書くと元の空回りに戻る（比べ用）。`render_park_diag_off` に 1 を書くと待たせそのものを外す（伸びる余地の確かめ用、画面は乱れる）
+### pico-sdk のロック差し替え（`include/pico_rtos_adapter.h`）
 
-## 2026-10-31 追記（2）: QMI の印（自動）とシグナル（ユーザー指示）
-### QMI の印（`mb_task_t.qmi`、手付けの `gate_ok` を置き換え）
-- bit0 = 触った: 関所が閉じている間に印の無いタスクがフラッシュ・PSRAM に触ると MPU の MemManage になり、`render.c` の受け口が
-  （タスクの中・積めた・ほかの割り込みの途中でない・BASEPRI / PRIMASK が 0 なら）`mb_gate_touched()` を呼ぶ。印を付けて関所の待ちの列で眠らせ（念のため 5ms）、
-  戻ると PendSV が印の無いタスクへ切り替える。触った命令は開いてから走ったときにやり直す。眠れない所（割り込みの中など）は今までどおり空回りで待つ
-- **自分から待つ・眠る（`block_cur`）と bit0 を下ろす**（USB のタスクのようにたまに触るものは、次の閉じた間にまた走らせてみる。計算し続けるものは付いたまま）
-- bit1 = いつも: スタックが QMI の先（`mb_port_stack_qmi`、RP2350 は 0x1xxxxxxx）なら `mb_task_create` が付ける（Ruby・Python・SGX。切り替えで積むだけで触る）。`mb_task_set_qmi(t, true)` でも付けられる
-- 閉じている間 `mb_kernel_pick` は印の無いタスクを優先度の順に選ぶ。`mb_gate_close_isr` は、いまのタスクに印が無ければ true
-- 実機（FB 表示中に Ruby で HDD から 940KB を 6 回）: 1.70 秒のまま、空回りの待ち 1,400 回 -> 207 回（残りは眠らせてほかのタスクを走らせる）、fifo_stall 0。負荷試験 PASS
-- 試し: ホストの模擬器の場面 21（関所・いつもの印）・22（触ったら眠る・自分から眠ると下ろす・印のあるタスクが走っているときの close）
+`PICO_CONFIG_RTOS_ADAPTER_HEADER` にこのヘッダを指定し、`m33beatos_use_pico_locks(target)` を付けると、pico-sdk のロックの持ち主をタスクの単位にし、タスクの待ちを RTOS の眠り（20µs）にする。割り込みの中・割り込みを止めている間・参加していないコアでは従来どおり `__wfe` で待つ。
 
-### シグナル（POSIX に倣う。番号と既定の動きは `m33beatos.h`）
-- `mb_kill(t, sig)`（タスク・割り込みから）・`mb_signal(sig, h)`（`MB_SIG_DFL` / `MB_SIG_IGN` / 関数。関数はタスクに 1 つ）・`mb_sigprocmask`・`mb_sigpending`・
-  `mb_sigwait(set, timeout, &sig)`・`mb_pause()`。待ち・眠りは `MB_ERR_INTR`（-7）で終わる（`mb_sleep_us` もシグナルで起きたら `MB_ERR_INTR`）
-- 届け方: 切り替えで選んだタスクに処理すべきものがあれば `mb_port_sig_inject`。M33 は保存してある続きの下に控え 8 語（cop・DCP の状態・元の sp）と
-  `mb_sig_deliver` を呼ぶ枠を積み、ハンドラが戻ると `mb_sig_trampoline` の `svc 1` で `mb_port_sig_return_c` が控えから元の続きへ（浮動小数点の遅延の積みは捨てる）。
-  模擬器は戻ったところで `mb_sig_deliver` を呼ぶ。自分に送ったとき・止めていたものを外したときはその場で
-- 既定: 終わる（ミューテックスを持っている間は手放すまで待つ）・STOP は止まる・CONT は送ったときに再開・CHLD / URG / WINCH / CONT は捨てる。KILL・STOP は受けられない・止められない
-- TCB は 1 タスクあたり約 26 バイト増える（受け方の関数はタスクに 1 つにして、表を持たない）
-- 試し: ホストの模擬器の場面 23a〜h（計算中のタスクへ・眠りを破る・既定で終わる・ミューテックスを手放すまで待つ・止めて外す・sigwait・STOP / CONT・捨てる・自分へ・KILL）、
-  QEMU の 9（計算だけのタスクへ 150µs ごとに 91 回送って 91 回とも、r4-r11・s0-s31 が保たれる。KILL で計算だけのタスクが終わる）
-- まだファームの側から送る所は無い（使い道はこれから: spawn した子の終わりに CHLD、画面モードの変わりに WINCH など）
+## 13. 試験とビルド
 
-## 2026-11-23〜24 追記: サスペンド安全化・シグナル修正・Core 0 サブタスク連携
-
-- **自タスクサスペンドのデッドロック解消とミューテックス保持時ガード（2026-11-23）**:
-  - `mb_task_suspend()` がスピンロック保持中に切り替えを要求してデッドロックする不具合を解消した。
-  - ミューテックス保持中のタスクをサスペンドしようとした場合は拒否する安全策と、`MB_SIGSTOP` を受け取ったタスクがミューテックスを保持している場合は解放完了まで遅延する仕組みを入れた（共有ロックを握ったまま停止して全系が詰まる事故を防ぐ）。
-- **`mb_svc` のローカルラベル衝突修正（2026-11-24）**:
-  - `mb_port_m33.S` の SVC ハンドラでローカルラベル `7:` が衝突していた箇所を `.Lsvc_sig_ret` へ改名し、シグナル復帰経路の誤分岐を防いだ。
-- **Core 0 サブタスク基盤（`src/core0/c0task.c`、2026-11-24、ABI 5.19）**:
-  - Core 0 は引き続きベアメタル（ライン割り込み・ペア描画・音 DMA）のままだが、描画に余裕がある時間帯（非 FB 時約 88〜95%、FB 表示時も余剰時間）を協調型シングルショット・サブタスク（`c0task`、最大 4 本）へ開放した。
-  - Core 1 のタスクから `sgx_api_t.task_create_core0()` で Core 0 サブタスクを起動でき、完了や同期待ちの起床はドアベル経由のセマフォ（`sem_db`）で M33BEATOS のタスクへ安全に通知する。
-  - Core 0 の RP2350 倍精度コプロセッサ（DCP）について、サブタスク起動前に `REFD` で `engaged` フラグをクリアするようにし、倍精度演算の 2.16 倍高速化（割り込み非競合の正常パス）を実現した。
-  - 詳細は独立解説書 `docs/multitask_architecture.md` を参照。
-
-## 2026-12-16 追記: sgnano からのバックポート（2026-12-04 監査修正・2026-12-13 タイムスライス）
-- **H2-7（シグナル復帰）**: 移植の層が `mb_sig_deliver` を呼ぶ枠を積んだときは `mb_task_t.sig_injected` を立て、`sig_active` を下ろすのは戻りの `svc 1`（`mb_port_sig_return_c`）で行う。`mb_sig_deliver` が戻る前に下ろすと、その間の切り替えでもう 1 つ枠が積まれて元の続きを上書きし、ミューテックスを持っている間の STOP で戻れなくなっていた
-- **H2-8**: シグナルの `MB_ERR_INTR` で取れなかったときにやり直す `mb_mutex_lock_always(m)` を追加した
-- **H2-9**: `MB_SIGSTOP` を処理するときは、割り込みを戻す前に `mb_task_suspend` する（戻してから止めると、その間に来た CONT を「止まっていない」と捨てて戻らなかった）
-- **タイムスライス（2026-12-13）**: 上位のタスクに割り込まれて同じタスクへ戻ったら、期限を付け直さず残りのスライスを使う（`slice_task` / `slice_until`。SMP ではコアごと）。`mb_task_set_slice_us(t, us)` を追加し、同じ優先度のミューテックスの持ち主を待つときは持ち主を列の先頭へ出して残りのスライスを渡す（`owner_run_next`）。ホストの模擬器に場面 3c・3d を追加（直す前の形では NG になることを確認済み、sgnano での確認）
-
+- ホストの模擬器と QEMU の試験: `python3 scripts/test_rtos.py`
+  - ホスト模擬器（ucontext と仮想の時計、ASan / UBSan つき）: 1 コアの場面・乱数の混ぜ・タスクの取り合い（`tests/host/test_kernel.c`、`test_tasks.c`）、2 コアの SMP 試験（`test_smp.c`、`MB_NCORES=2`）
+  - QEMU mps2-an505: 本物の例外・PendSV・SVC・UsageFault・遅延保存・PSPLIM・アラーム（`tests/qemu/test_m33.c`、`port_an505.c`）
+- RP2350 の実機試験ファーム: `tests/rp2350/`（1 コア構成、`rtos_test`）と `tests/rp2350_smp/`（SMP、両コア、`rtos_smp_test`）。
+- ビルド方法と生成物は [README](../README.md) を参照。

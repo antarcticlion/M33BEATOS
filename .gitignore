@@ -2,6 +2,7 @@ build/
 build_*/
 build_tools/
 __pycache__/
+/legacy/
 
 # Editor / OS
 *~

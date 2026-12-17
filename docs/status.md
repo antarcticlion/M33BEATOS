@@ -14,12 +14,11 @@ RP2350 (Cortex-M33) 専用のリアルタイム OS。
 
 ## 出どころと状態
 - 2026-11-28: sgnano の `src/rtos/` (コミット 2daee1a、sgnano の core1 で実働しているもの) から再整備した。
-
 - 2026-12-16: sgnano の現在の `src/rtos/` からバックポート出来る修正を反映した:
   2026-12-04 の監査修正（H2-7 シグナル復帰の `sig_injected`、H2-8 `mb_mutex_lock_always`、H2-9 STOP の順序）と、
   2026-12-13 のタイムスライス修正（割り込まれて戻ったら残りのスライスを使う、`mb_task_set_slice_us`、同じ優先度のミューテックス持ち主を先に走らせる）。
   SMP 版では `slice_task` / `slice_until` をコアごとに持つ。ホスト・QEMU の試しと単独ビルドで確認（実機は未確認）。
-- SMP (両コアで 1 つのカーネル) に対応した。設計は [docs/SMP.md](SMP.md)。
+- SMP (両コアで 1 つのカーネル) に対応した。仕様は [docs/SMP.md](SMP.md)。
   AMP/SMP 対応版は、後で sgnano へバックポートする。
 - 使っているプロジェクト: sgnano (core1、バックポート前の版)。
 
@@ -38,8 +37,8 @@ RP2350 (Cortex-M33) 専用のリアルタイム OS。
 | `tests/rp2350/` | 実機の試しのファーム (core1 だけ) |
 | `tests/rp2350_smp/` | 実機の試しのファーム (SMP、両コア) |
 | `scripts/test_rtos.py` | ホストと QEMU の試しを回す |
-| `docs/SPEC.md` | sgnano での仕様書 (写し) |
-| `docs/SMP.md` | SMP 化の設計 |
+| `docs/SPEC.md` | カーネルの仕様書 |
+| `docs/SMP.md` | SMP の仕様 |
 
 ## ビルドと試し
 ```sh

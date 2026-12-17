@@ -1,7 +1,7 @@
 # M33BEATOS
 
 RP2350 (Cortex-M33) 専用のリアルタイム OS です。単独のファームとしても、pico-sdk を使うアプリの静的ライブラリとしても使えます。
-2 コア (SMP) で 1 つのカーネルを共有します。
+1 コア構成でも、2 コア (SMP) で 1 つのカーネルを共有する構成でも動きます。
 
 ## 特徴
 
@@ -11,12 +11,12 @@ RP2350 (Cortex-M33) 専用のリアルタイム OS です。単独のファー�
 - PSPLIM によるスタックあふれの検出、POSIX 風のシグナル
 - QMI の印（PSRAM フラグ）と関所: フラッシュ・PSRAM に触るタスクだけを止める区間
 - タスクごとのプロファイル（切り替え回数・走った時間の環）
-- SMP: 2 コアで 1 カーネル、タスクのコア固定 (`mb_task_set_affinity`)、IPI
+- 1 コア / SMP (2 コア): 両コアで 1 つのカーネルを共有し、タスクのコア固定 (`mb_task_set_affinity`) と IPI に対応
 
 ## 状態
 
 - ホストの模擬器（ASan / UBSan つき、1 コアと 2 コア）と QEMU mps2-an505 の試しは成功しています。
-- RP2350B2 (`weact_studio_rp2350b_core`) の実機で、core1 のテスト (`rtos_test`) と SMP のテスト (`rtos_smp_test`) を確認済みです（2026-12-17）。
+- RP2350B2 (`weact_studio_rp2350b_core`) の実機で、1 コア構成のテスト (`rtos_test`) と SMP 構成のテスト (`rtos_smp_test`) を確認済みです（2026-12-17）。
 - それ以外のボードは未確認です。RP2040 には対応していません。
 - sgnano の `src/rtos/` から再整備し、SMP 対応を追加しました。
 
@@ -33,13 +33,12 @@ RP2350 (Cortex-M33) 専用のリアルタイム OS です。単独のファー�
 | `port/rp2350/` | RP2350（時計・アラーム、例外の表、pico-sdk のロック） |
 | `tests/host/` | ホストの模擬器とカーネルの試し |
 | `tests/qemu/` | QEMU mps2-an505 での移植層の試し |
-| `tests/rp2350/` | RP2350 実機の試し（core1） |
+| `tests/rp2350/` | RP2350 実機の試し（1 コア構成） |
 | `tests/rp2350_smp/` | RP2350 実機の試し（SMP、両コア） |
 | `scripts/test_rtos.py` | ホストと QEMU の試しを回す |
 | `docs/SPEC.md` | 仕様 |
-| `docs/SMP.md` | SMP 化の設計と進捗 |
+| `docs/SMP.md` | SMP の仕様 |
 | `docs/status.md` | 確認結果と経緯 |
-
 
 ## ビルドと試し
 
@@ -89,7 +88,7 @@ mb_start();
 ## ドキュメント
 
 - [`docs/SPEC.md`](docs/SPEC.md) — カーネルの仕様（API、スケジューラ、優先度貸し出し、移植層）
-- [`docs/SMP.md`](docs/SMP.md) — SMP 化の設計と進捗
+- [`docs/SMP.md`](docs/SMP.md) — SMP の仕様
 - [`docs/status.md`](docs/status.md) — 出どころ、構成、テスト結果と実機確認の記録
 
 ## ライセンス
