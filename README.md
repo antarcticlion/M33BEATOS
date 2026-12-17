@@ -91,3 +91,7 @@ mb_start();
 - [`docs/SPEC.md`](docs/SPEC.md) — カーネルの仕様（API、スケジューラ、優先度貸し出し、移植層）
 - [`docs/SMP.md`](docs/SMP.md) — SMP 化の設計と進捗
 - [`docs/status.md`](docs/status.md) — 出どころ、構成、テスト結果と実機確認の記録
+
+## ライセンス
+
+MIT License。[`LICENSE`](LICENSE) を参照してください。
